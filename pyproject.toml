@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pvzsim"
+version = "0.1.0"
+description = "Discrete-event simulation model of an Ozon pickup point (SimPy + Tkinter)"
+readme = "SMO.md"
+requires-python = ">=3.11"
+dependencies = [
+    "simpy>=4.1",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "matplotlib>=3.8",
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["pvzsim*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "validation: analytical and ODE benchmark validation tests",
+]
