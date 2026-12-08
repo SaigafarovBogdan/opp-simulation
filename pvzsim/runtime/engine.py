@@ -76,6 +76,21 @@ def validate_config_basic(config: ScenarioConfig) -> None:
         raise ValueError(f"customer.K_q must be >= 0, got {cust.K_q!r}")
     if cust.balk_gamma < 0.0 or math.isnan(cust.balk_gamma):
         raise ValueError(f"customer.balk_gamma must be >= 0, got {cust.balk_gamma!r}")
+    if not 0.0 <= float(cust.p_fitting) <= 1.0:
+        raise ValueError(f"customer.p_fitting must be in [0, 1], got {cust.p_fitting!r}")
+    staff = config.staff
+    if staff.dispatch_policy not in {"non_preemptive_steps", "aging", "preemptive_resume"}:
+        raise ValueError(f"Invalid staff.dispatch_policy {staff.dispatch_policy!r}")
+    if staff.c_fitting < 0:
+        raise ValueError(f"staff.c_fitting must be >= 0, got {staff.c_fitting!r}")
+    if cust.p_fitting > 0.0 and staff.c_fitting == 0:
+        raise ValueError("staff.c_fitting must be positive when customer.p_fitting > 0")
+    if not math.isfinite(float(staff.aging_alpha)) or staff.aging_alpha < 0.0:
+        raise ValueError(f"staff.aging_alpha must be finite and >= 0, got {staff.aging_alpha!r}")
+    if set(staff.class_priorities) - set(range(6)):
+        raise ValueError("staff.class_priorities keys must be task classes 0..5")
+    if any(isinstance(v, bool) or not math.isfinite(float(v)) for v in staff.class_priorities.values()):
+        raise ValueError("staff.class_priorities values must be finite integers")
 
     ops = config.operations
     for field_name in ops._FIELD_NAMES:

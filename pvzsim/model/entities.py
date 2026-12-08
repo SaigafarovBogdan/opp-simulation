@@ -66,6 +66,7 @@ class Task:
     kind: str
     base_prio: int
     steps: list[Step]
+    priority_class: int | None = None
     i: int = 0
     t_enq: float = 0.0
     remaining: float | None = None
@@ -82,6 +83,12 @@ class Task:
             )
         if self.i < 0:
             raise ValueError(f"Task step index i must be >= 0, got {self.i}")
+        if self.priority_class is not None and (
+            isinstance(self.priority_class, bool) or not 0 <= int(self.priority_class) <= 5
+        ):
+            raise ValueError(
+                f"Task priority_class must be an integer in [0, 5], got {self.priority_class!r}"
+            )
         if self.remaining is not None and (
             not math.isfinite(self.remaining) or self.remaining < 0.0
         ):

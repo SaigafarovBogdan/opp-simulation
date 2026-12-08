@@ -64,11 +64,19 @@ class TaskQueue:
         trace_logger: TraceLogger | None = None,
         on_queue_change: Callable[[float, int], None] | None = None,
         on_task_wait: Callable[[Task, float], None] | None = None,
+        dispatch_policy: str = "non_preemptive_steps",
+        aging_alpha: float = 0.0,
     ) -> None:
         self.env: simpy.Environment = env
         self.trace_logger: TraceLogger | None = trace_logger
         self.on_queue_change: Callable[[float, int], None] | None = on_queue_change
         self.on_task_wait: Callable[[Task, float], None] | None = on_task_wait
+        if dispatch_policy not in {"non_preemptive_steps", "aging", "preemptive_resume"}:
+            raise ValueError(f"Invalid dispatch_policy {dispatch_policy!r}")
+        if not math.isfinite(float(aging_alpha)) or float(aging_alpha) < 0.0:
+            raise ValueError(f"aging_alpha must be finite and >= 0, got {aging_alpha!r}")
+        self.dispatch_policy = dispatch_policy
+        self.aging_alpha = float(aging_alpha)
 
         self._items: list[Task] = []
         self._seq_counter: int = 0
@@ -135,6 +143,7 @@ class TaskQueue:
                     "task_id": task.task_id,
                     "kind": task.kind,
                     "prio": int(task.base_prio),
+                    "priority_class": task.priority_class,
                     "queue_len": q_len,
                     "pos": max(0, q_len - 1),
                 },
@@ -166,6 +175,7 @@ class TaskQueue:
                     "task_id": task.task_id,
                     "kind": task.kind,
                     "prio": int(task.base_prio),
+                    "priority_class": task.priority_class,
                     "queue_len": q_len,
                     "pos": max(0, q_len - 1),
                     "requeued": True,
@@ -247,44 +257,75 @@ class TaskQueue:
         if removed:
             self._notify_queue_change(now_f)
 
-    def pop_next(self, now: float) -> Task | None:
-        """Pop the next active task in FIFO order `(t_enq, seq)`, discarding cancelled tasks."""
-        now_f = float(now)
-        self._purge_externally_cancelled(now_f)
-        if not self._items:
-            return None
+    def _base_priority(self, task: Task) -> int:
+        return int(task.base_prio if task.priority_class is None else task.base_prio)
 
-        best_idx = min(
-            range(len(self._items)),
-            key=lambda idx: (
-                self._items[idx].t_enq,
-                self._seq_by_id.get(id(self._items[idx]), 0),
-            ),
+    def effective_priority(self, task: Task, now: float | None = None) -> float:
+        now_f = float(self.env.now if now is None else now)
+        base = float(self._base_priority(task))
+        if self.dispatch_policy == "aging":
+            return base - self.aging_alpha * max(0.0, now_f - float(task.t_enq))
+        return base
+
+    def dispatch_key(self, task: Task, now: float | None = None) -> tuple[float, float, int]:
+        return (
+            self.effective_priority(task, now),
+            float(task.t_enq),
+            self._seq_by_id.get(id(task), 0),
         )
+
+    def _trace_prio(self, task: Task, now: float) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "task_id": task.task_id,
+            "kind": task.kind,
+            "prio": int(task.base_prio),
+        }
+        if task.priority_class is not None:
+            data["priority_class"] = int(task.priority_class)
+        data["effective_prio"] = self.effective_priority(task, now)
+        return data
+
+    def _remove_and_wait(self, best_idx: int, now_f: float, reason: str) -> Task:
         task = self._items.pop(best_idx)
         key = id(task)
         start_t = self._sojourn_start.pop(key, task.t_enq)
         self._seq_by_id.pop(key, None)
         wait_sec = max(0.0, now_f - start_t)
-
         if self.trace_logger is not None:
-            self.trace_logger.log(
-                t=now_f,
-                kind="queue_deq",
-                ent=_task_ent_id(task),
-                station="queue",
-                data={
-                    "task_id": task.task_id,
-                    "kind": task.kind,
-                    "reason": "dispatched",
-                    "queue_len": self.length,
-                },
-            )
-
+            data = self._trace_prio(task, now_f)
+            data.update({"reason": reason, "queue_len": self.length})
+            self.trace_logger.log(t=now_f, kind="queue_deq", ent=_task_ent_id(task), station="queue", data=data)
         self._notify_queue_change(now_f)
         if self.on_task_wait is not None:
             self.on_task_wait(task, wait_sec)
         return task
+
+    def pop_next(self, now: float) -> Task | None:
+        """Pop the active task using the configured stable dispatch key."""
+        now_f = float(now)
+        self._purge_externally_cancelled(now_f)
+        if not self._items:
+            return None
+        best_idx = min(
+            range(len(self._items)),
+            key=lambda idx: self.dispatch_key(self._items[idx], now_f),
+        )
+        return self._remove_and_wait(best_idx, now_f, "dispatched")
+
+    def has_higher_prio(self, task: Task, now: float | None = None) -> bool:
+        """Return whether an active queued task strictly precedes ``task``."""
+        now_f = float(self.env.now if now is None else now)
+        candidate_key = self.dispatch_key(task, now_f)
+        return any(
+            item is not task
+            and not item.cancelled
+            and self.dispatch_key(item, now_f) < candidate_key
+            for item in self._items
+        )
+
+    def active_tasks(self) -> list[Task]:
+        """Return active queued tasks (including their stable dispatch order)."""
+        return [item for item in self._items if not item.cancelled]
 
 
 class StaffAgent:
@@ -318,6 +359,8 @@ class StaffAgent:
         self._last_state_change: float = float(env.now)
 
         self.current_task: Task | None = None
+        self._active_step_process: simpy.Process | None = None
+        self._preempt_requested: bool = False
         self._on_shift: bool = False
         self._agent_hard_closed: bool = False
         self._agent_serve_queued: bool = False
@@ -390,9 +433,10 @@ class StaffAgent:
         return True
 
     def _bind_task(self, task: Task, now: float) -> str:
-        start_event, _, station = _TASK_KIND_FSM_MAP[task.kind]
+        start_event, resume_event, station = _TASK_KIND_FSM_MAP[task.kind]
+        event = resume_event if self.fsm.state == "SUSPENDED" else start_event
         self._transition(
-            start_event,
+            event,
             now,
             station=station,
             meta={"task_id": task.task_id, "kind": task.kind},
@@ -457,8 +501,10 @@ class StaffAgent:
             work_time = task.remaining if task.remaining is not None else step.duration
             task.remaining = None
             start = float(self.env.now)
+            self._active_step_process = self.process
             try:
                 yield self.env.timeout(work_time)
+                self._active_step_process = None
                 task.i += 1
                 done_t = float(self.env.now)
                 if task.on_step_complete is not None:
@@ -478,6 +524,7 @@ class StaffAgent:
                         self.pool.queue.requeue(task, done_t)
                         return "yielded_at_safe_point"
             except simpy.Interrupt:
+                self._active_step_process = None
                 now_t = float(self.env.now)
                 elapsed = now_t - start
                 rem = max(0.0, work_time - elapsed)
@@ -642,6 +689,8 @@ class StaffPool:
             trace_logger=trace_logger,
             on_queue_change=on_queue_change,
             on_task_wait=on_task_wait,
+            dispatch_policy=staff_cfg.dispatch_policy,
+            aging_alpha=staff_cfg.aging_alpha,
         )
         self.agents: list[StaffAgent] = [
             StaffAgent(
@@ -672,12 +721,34 @@ class StaffPool:
         self._started_task_ids.discard(id(task))
 
     def has_higher_prio(self, task: Task) -> bool:
-        """Return True if a higher-priority task is waiting (always False in Stage 3 FIFO)."""
-        return False
+        """Return whether a queued task precedes ``task`` under the pool policy."""
+        return self.queue.has_higher_prio(task, self.env.now)
+
+    def _maybe_preempt(self, incoming: Task) -> None:
+        if self.staff_cfg.dispatch_policy != "preemptive_resume":
+            return
+        incoming_key = self.queue.dispatch_key(incoming, self.env.now)
+        candidates = [
+            agent for agent in self.agents
+            if agent.current_task is not None
+            and agent._active_step_process is not None
+            and agent.is_on_shift
+        ]
+        if not candidates:
+            return
+        worst = max(
+            candidates,
+            key=lambda agent: self.queue.dispatch_key(agent.current_task, self.env.now),
+        )
+        worst_key = self.queue.dispatch_key(worst.current_task, self.env.now)
+        if incoming_key < worst_key and worst._active_step_process is not None:
+            worst._preempt_requested = True
+            worst._active_step_process.interrupt("higher_priority_task")
 
     def enqueue(self, task: Task) -> None:
-        """Enqueue a task into the shared queue at `self.env.now`."""
+        """Enqueue a task and, for PR, interrupt a strictly lower-priority task."""
         self.queue.enqueue(task, self.env.now)
+        self._maybe_preempt(task)
 
     def cancel(self, task: Task) -> bool:
         """Cancel a queued task at `self.env.now`."""

@@ -93,6 +93,11 @@ class ModeASimulation:
             horizon_sec=self.horizon_sec,
             on_task_wait=self._on_task_wait,
         )
+        self.fitting_rooms: simpy.Resource | None = (
+            simpy.Resource(env, capacity=int(config.staff.c_fitting))
+            if int(config.staff.c_fitting) > 0
+            else None
+        )
 
         # Precompile distribution samplers once per replication
         ops = config.operations
@@ -328,6 +333,100 @@ class ModeASimulation:
         )
         return customer, u_balk
 
+    def _build_session_2_task(self, customer: Customer) -> Task:
+        """Build the post-fitting counter session without duplicating Wq(2)."""
+        durs = customer.service_durations
+        prio = int(self.config.staff.class_priorities.get(0, 0))
+        final = (
+            Step("RETURN_PROCESS", durs["return_process"], safe_point_after=False)
+            if customer.will_refuse
+            else Step("HANDOVER", durs["handover"], safe_point_after=False)
+        )
+        task_id = f"T:{customer.customer_id}:2"
+
+        def _on_start(t_obj: Task, now: float) -> None:
+            customer.t_start_2 = now
+            customer.transition("start_service_2", now, station="counter")
+            self.stats.record_start_service_2(now, customer.entity_id, float(customer.t_enq_2))
+
+        def _on_done(t_obj: Task, now: float) -> None:
+            customer.t_end_2 = now
+            customer.t_exit = now
+            customer.transition(
+                "complete_return" if customer.will_refuse else "complete_handover",
+                now,
+                station="counter",
+            )
+            wq1 = max(0.0, float(customer.t_start_1 or now) - customer.arrival_time)
+            first_start = customer.t_start_1 if customer.t_start_1 is not None else now
+            first_end = customer.t_end_1 if customer.t_end_1 is not None else first_start
+            service_total = float(first_end - first_start) + float(
+                customer.service_durations["fitting"]
+            ) + t_obj.total_duration
+            self.stats.record_served(
+                now,
+                customer.entity_id,
+                t_arr=customer.arrival_time,
+                wq1=wq1,
+                service_total=service_total,
+            )
+            self.trace_logger.log(
+                now,
+                "end",
+                customer.entity_id,
+                "counter",
+                {"outcome": "DONE", "service_total": service_total, "wq1": wq1},
+            )
+
+        return Task(
+            task_id=task_id,
+            kind="session_2",
+            base_prio=prio,
+            priority_class=0,
+            steps=[final],
+            entity=customer,
+            on_start=_on_start,
+            on_done=_on_done,
+        )
+
+    def _fitting_proc(self, customer: Customer) -> Generator[simpy.Event, Any, None]:
+        """Run the fitting-room hold and enqueue the second staff session."""
+        if self.fitting_rooms is None:
+            raise RuntimeError("FittingRooms capacity is zero but a fitting was requested")
+        request = self.fitting_rooms.request()
+        acquired = False
+        lock_task: Task | None = None
+        try:
+            if self.config.staff.lock_staff_on_fitting:
+                lock_task = Task(
+                    task_id=f"FITLOCK:{customer.customer_id}",
+                    kind="session_1",
+                    base_prio=int(self.config.staff.class_priorities.get(0, 0)),
+                    priority_class=0,
+                    steps=[Step("FITTING_LOCK", float(customer.service_durations["fitting"]))],
+                    entity=None,
+                )
+                self.stats.record_queue_enq(float(self.env.now), lock_task.task_id)
+                self.pool.enqueue(lock_task)
+            yield request
+            acquired = True
+            start = float(self.env.now)
+            if customer.can_trigger("start_fitting"):
+                customer.transition("start_fitting", start, station="fitting")
+            yield self.env.timeout(float(customer.service_durations["fitting"]))
+            end = float(self.env.now)
+            if customer.can_trigger("finish_fitting"):
+                customer.transition("finish_fitting", end, station="fitting")
+            customer.t_enq_2 = end
+            task = self._build_session_2_task(customer)
+            self.stats.record_queue_enq(end, task.task_id)
+            self.pool.enqueue(task)
+        finally:
+            if acquired:
+                self.fitting_rooms.release(request)
+            elif not request.triggered:
+                request.cancel()
+
     def _build_mode_a_task(self, customer: Customer) -> Task:
         durs = customer.service_durations
         prios = self.config.staff.class_priorities
@@ -350,16 +449,22 @@ class ModeASimulation:
         else:
             kind = "session_1"
             base_prio = int(prios.get(1, 1))
-            final_step = (
-                Step("RETURN_PROCESS", durs["return_process"], safe_point_after=False)
-                if customer.will_refuse
-                else Step("HANDOVER", durs["handover"], safe_point_after=False)
-            )
-            steps = [
-                Step("IDENTIFY", durs["identify"], safe_point_after=False),
-                Step("SEARCH", durs["search"], safe_point_after=False),
-                final_step,
-            ]
+            if customer.wants_fitting:
+                steps = [
+                    Step("IDENTIFY", durs["identify"], safe_point_after=False),
+                    Step("SEARCH", durs["search"], safe_point_after=False),
+                ]
+            else:
+                final_step = (
+                    Step("RETURN_PROCESS", durs["return_process"], safe_point_after=False)
+                    if customer.will_refuse
+                    else Step("HANDOVER", durs["handover"], safe_point_after=False)
+                )
+                steps = [
+                    Step("IDENTIFY", durs["identify"], safe_point_after=False),
+                    Step("SEARCH", durs["search"], safe_point_after=False),
+                    final_step,
+                ]
 
         task_id = f"T:{customer.customer_id}:1"
         stop_watch = self.env.event()
@@ -392,6 +497,10 @@ class ModeASimulation:
                 )
                 return
 
+            if customer.wants_fitting and customer.visit_type == "pickup" and not customer.is_not_ready:
+                self.env.process(self._fitting_proc(customer))
+                return
+
             fsm_event = (
                 "complete_return"
                 if (customer.visit_type == "return_only" or customer.will_refuse)
@@ -419,6 +528,7 @@ class ModeASimulation:
             task_id=task_id,
             kind=kind,
             base_prio=base_prio,
+            priority_class=2 if customer.visit_type == "return_only" else 1,
             steps=steps,
             entity=customer,
             on_start=_on_start,

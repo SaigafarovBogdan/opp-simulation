@@ -1572,14 +1572,184 @@ def run_simple_simpy_resource(
     )
 
 
+@dataclass(frozen=True)
+class PriorityBenchmarkMetrics:
+    """Steady-state M/G/1 priority metrics, with classes ordered 0 (highest) first."""
+
+    model: str
+    lambdas: tuple[float, ...]
+    service_means: tuple[float, ...]
+    service_second_moments: tuple[float, ...]
+    rho: tuple[float, ...]
+    cumulative_rho: tuple[float, ...]
+    queue_wait: tuple[float, ...]
+    response_time: tuple[float, ...]
+    effective_service: tuple[float, ...]
+    residual_work: tuple[float, ...]
+
+    @property
+    def wq(self) -> tuple[float, ...]:
+        return self.queue_wait
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _priority_inputs(
+    lambdas: Sequence[float],
+    service_means: Sequence[float],
+    service_second_moments: Sequence[float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if not (len(lambdas) == len(service_means) == len(service_second_moments)):
+        raise ValueError("lambdas, service_means and service_second_moments must have equal lengths")
+    if not lambdas:
+        raise ValueError("At least one priority class is required")
+    lam = np.asarray(lambdas, dtype=float)
+    means = np.asarray(service_means, dtype=float)
+    m2 = np.asarray(service_second_moments, dtype=float)
+    if not np.all(np.isfinite(np.concatenate((lam, means, m2)))):
+        raise ValueError("Priority inputs must be finite")
+    if np.any(lam < 0) or np.any(means <= 0) or np.any(m2 < means * means):
+        raise ValueError("Require lambda >= 0, service means > 0, and m2 >= mean^2")
+    rho = lam * means
+    sigma = np.cumsum(rho)
+    if float(sigma[-1]) >= 1.0:
+        raise ValueError(f"Priority system requires sum(rho) < 1, got {sigma[-1]:.6g}")
+    return lam, means, m2, rho, sigma
+
+
+def solve_cobham(
+    lambdas: Sequence[float],
+    service_means: Sequence[float],
+    service_second_moments: Sequence[float],
+) -> PriorityBenchmarkMetrics:
+    """Cobham's M/G/1 non-preemptive strict-priority formula."""
+    lam, means, m2, rho, sigma = _priority_inputs(lambdas, service_means, service_second_moments)
+    w0 = float(np.dot(lam, m2) / 2.0)
+    prev = np.concatenate(([0.0], sigma[:-1]))
+    waits = w0 / ((1.0 - prev) * (1.0 - sigma))
+    residual = np.full(len(lam), w0)
+    return PriorityBenchmarkMetrics(
+        "M/G/1-Cobham", tuple(lam), tuple(means), tuple(m2), tuple(rho), tuple(sigma),
+        tuple(waits), tuple(waits + means), tuple(means), tuple(residual),
+    )
+
+
+def solve_preemptive_resume(
+    lambdas: Sequence[float],
+    service_means: Sequence[float],
+    service_second_moments: Sequence[float],
+) -> PriorityBenchmarkMetrics:
+    """M/G/1 preemptive-resume priority benchmark.
+
+    ``effective_service`` is the completion time of a class-k job while all
+    higher classes retain priority; ``queue_wait`` is the residual-work term.
+    """
+    lam, means, m2, rho, sigma = _priority_inputs(lambdas, service_means, service_second_moments)
+    prev = np.concatenate(([0.0], sigma[:-1]))
+    residual_prefix = np.cumsum(lam * m2 / 2.0)
+    effective = means / (1.0 - prev)
+    waits = residual_prefix / ((1.0 - prev) * (1.0 - sigma))
+    response = waits + effective
+    return PriorityBenchmarkMetrics(
+        "M/G/1-preemptive-resume", tuple(lam), tuple(means), tuple(m2), tuple(rho), tuple(sigma),
+        tuple(waits), tuple(response), tuple(effective), tuple(residual_prefix),
+    )
+
+
+def solve_kleinrock_aging(
+    lambdas: Sequence[float],
+    service_means: Sequence[float],
+    service_second_moments: Sequence[float],
+    alpha: float,
+) -> PriorityBenchmarkMetrics:
+    """Linear delay-dependent priority benchmark.
+
+    ``alpha`` has units 1/sec in ``p_eff = p_base - alpha * delay``.  At
+    ``alpha == 0`` this is exactly the static-priority Cobham result.  For
+    positive alpha, the Kleinrock approximation is evaluated by repeatedly
+    updating the class order at the mean delay, with FIFO tie-breaking.
+    """
+    if not math.isfinite(float(alpha)) or float(alpha) < 0.0:
+        raise ValueError("alpha must be finite and >= 0")
+    base = solve_cobham(lambdas, service_means, service_second_moments)
+    if float(alpha) == 0.0:
+        return PriorityBenchmarkMetrics(
+            "M/G/1-aging", base.lambdas, base.service_means, base.service_second_moments,
+            base.rho, base.cumulative_rho, base.queue_wait, base.response_time,
+            base.effective_service, base.residual_work,
+        )
+    lam = np.asarray(base.lambdas); means = np.asarray(base.service_means); m2 = np.asarray(base.service_second_moments)
+    rho = np.asarray(base.rho)
+    waits = np.asarray(base.queue_wait, dtype=float)
+    # Fixed-point Kleinrock approximation: order by the effective priority at
+    # the current mean delay, retaining original class order for ties.
+    for _ in range(100):
+        order = sorted(range(len(lam)), key=lambda k: (-float(alpha) * waits[k], k))
+        ranked = solve_cobham(lam[order], means[order], m2[order])
+        new_waits = np.empty_like(waits)
+        for j, k in enumerate(order):
+            new_waits[k] = ranked.queue_wait[j]
+        if np.max(np.abs(new_waits - waits)) < 1e-10:
+            waits = new_waits
+            break
+        waits = 0.5 * waits + 0.5 * new_waits
+    return PriorityBenchmarkMetrics(
+        "M/G/1-aging", tuple(lam), tuple(means), tuple(m2), tuple(rho),
+        tuple(np.cumsum(rho)), tuple(waits), tuple(waits + means), tuple(means),
+        tuple(np.full(len(lam), float(np.dot(lam, m2) / 2.0))),
+    )
+
+
+def solve_mt_g_infinity(
+    breaks_sec: Sequence[float],
+    rates_per_sec: Sequence[float],
+    service: DistConfig | DistributionSampler,
+    grid_sec: Sequence[float],
+) -> dict[str, Any]:
+    """Compute ``m(t)=integral lambda(u) P(S>t-u) du`` on a supplied grid."""
+    breaks = np.asarray(breaks_sec, dtype=float)
+    rates = np.asarray(rates_per_sec, dtype=float)
+    grid = np.asarray(grid_sec, dtype=float)
+    if breaks.ndim != 1 or rates.ndim != 1 or len(breaks) != len(rates) + 1:
+        raise ValueError("breaks_sec must have exactly one more item than rates_per_sec")
+    if len(grid) == 0 or np.any(~np.isfinite(grid)) or np.any(np.diff(grid) < 0):
+        raise ValueError("grid_sec must be a non-empty sorted finite sequence")
+    if np.any(~np.isfinite(breaks)) or np.any(np.diff(breaks) <= 0) or np.any(rates < 0):
+        raise ValueError("Invalid arrival profile")
+    sampler = make_sampler(service) if isinstance(service, DistConfig) else service
+    values: list[float] = []
+    for t in grid:
+        total = 0.0
+        for a, b, rate in zip(breaks[:-1], breaks[1:], rates):
+            lo, hi = float(a), min(float(b), float(t))
+            if hi <= lo or rate == 0.0:
+                continue
+            # scipy quadrature is deterministic and supports all sampler wrappers.
+            total += float(rate * integrate.quad(lambda u: max(0.0, 1.0 - float(sampler.cdf(float(t) - u))), lo, hi, epsabs=1e-9, epsrel=1e-8)[0])
+        values.append(total)
+    return {
+        "model": "M_t/G/infinity",
+        "grid_sec": tuple(float(x) for x in grid),
+        "mean_occupied": tuple(values),
+        "integral": float(np.trapz(np.asarray(values), grid)) if len(grid) > 1 else 0.0,
+        "breakpoints": tuple(float(x) for x in breaks),
+    }
+
+
 __all__ = [
     "ConfidenceInterval",
     "KolmogorovODEResult",
+    "PriorityBenchmarkMetrics",
     "QueueBenchmarkMetrics",
     "arrivals_to_breaks",
     "compute_trace_bucket_metrics",
     "run_simple_simpy_resource",
+    "solve_cobham",
     "solve_erlang_a",
+    "solve_kleinrock_aging",
+    "solve_mt_g_infinity",
+    "solve_preemptive_resume",
     "solve_kolmogorov_ode",
     "solve_mg1",
     "solve_mm1",

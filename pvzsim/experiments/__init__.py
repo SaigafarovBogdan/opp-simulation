@@ -3,8 +3,14 @@
 from pvzsim.experiments.benchmarks import (
     ConfidenceInterval,
     KolmogorovODEResult,
+    PriorityBenchmarkMetrics,
     QueueBenchmarkMetrics,
     arrivals_to_breaks,
+    solve_cobham,
+    solve_kleinrock_aging,
+    solve_mt_g_infinity,
+    solve_preemptive_resume,
+
     compute_trace_bucket_metrics,
     run_simple_simpy_resource,
     solve_erlang_a,
@@ -20,8 +26,13 @@ from pvzsim.experiments.benchmarks import (
 __all__ = [
     "ConfidenceInterval",
     "KolmogorovODEResult",
+    "PriorityBenchmarkMetrics",
     "QueueBenchmarkMetrics",
     "arrivals_to_breaks",
+    "solve_cobham",
+    "solve_kleinrock_aging",
+    "solve_mt_g_infinity",
+    "solve_preemptive_resume",
     "compute_trace_bucket_metrics",
     "run_simple_simpy_resource",
     "solve_erlang_a",
