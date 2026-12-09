@@ -9,7 +9,8 @@ import simpy
 
 from pvzsim.core.stats import RunResult
 from pvzsim.model.config import SECONDS_PER_DAY, DistConfig, ScenarioConfig
-from pvzsim.model.simulation import ModeASimulation
+from pvzsim.model.simulation import ModeASimulation, ModeBSimulation
+from pvzsim.model.validator import validate_config
 from pvzsim.runtime.trace import VALID_LEVELS, TraceLogger
 
 VALID_MODES: frozenset[str] = frozenset({"exogenous_A", "endogenous_B"})
@@ -108,12 +109,16 @@ def run(
     sl_threshold_sec: float = 300.0,
     arrival_times: Sequence[float] | None = None,
     deterministic_rate_per_sec: float | None = None,
+    order_times: Sequence[float] | None = None,
+    return_visit_times: Sequence[float] | None = None,
+    seed_initial_stock: bool = True,
     little_law_tol: float = 1e-6,
 ) -> RunResult:
     """Execute a single deterministic replication of `config` in SimPy.
 
-    Stage 3 supports `general.mode == "exogenous_A"`. Endogenous Mode B
-    (`"endogenous_B"`) will be enabled in Stage 7/8.
+    Supports both `general.mode == "exogenous_A"` (`ModeASimulation`) and
+    `general.mode == "endogenous_B"` (`ModeBSimulation`), checking config
+    validity, order conservation, and finite-horizon Little's Law invariants.
     """
     if trace_level not in VALID_LEVELS:
         raise ValueError(
@@ -122,35 +127,78 @@ def run(
     if sl_threshold_sec < 0.0 or not math.isfinite(sl_threshold_sec):
         raise ValueError(f"sl_threshold_sec must be finite and >= 0, got {sl_threshold_sec!r}")
 
+    val_res = validate_config(config)
+    raw_gamma = config.customer.balk_gamma
+    allow_inf_gamma = (
+        not isinstance(raw_gamma, bool)
+        and isinstance(raw_gamma, (int, float))
+        and math.isinf(float(raw_gamma))
+        and float(raw_gamma) > 0.0
+    )
+    blocking_errors = [
+        err
+        for err in val_res.errors
+        if not (allow_inf_gamma and err.code == "CUSTOMER_INVALID_BALK_GAMMA")
+    ]
+    if blocking_errors:
+        raise ValueError("; ".join(err.message for err in blocking_errors))
+
     validate_config_basic(config)
-    if config.general.mode != "exogenous_A":
-        raise NotImplementedError(
-            f"Simulation mode {config.general.mode!r} is not implemented yet in Stage 3; "
-            "use general.mode='exogenous_A'."
-        )
 
     env = simpy.Environment()
     trace_logger = TraceLogger(level=trace_level)
-    sim = ModeASimulation(
-        env=env,
-        config=config,
-        seed=seed,
-        rep=rep,
-        trace_logger=trace_logger,
-        sl_threshold_sec=sl_threshold_sec,
-        arrival_times=arrival_times,
-        deterministic_rate_per_sec=deterministic_rate_per_sec,
-    )
+    if config.general.mode == "exogenous_A":
+        sim: ModeASimulation | ModeBSimulation = ModeASimulation(
+            env=env,
+            config=config,
+            seed=seed,
+            rep=rep,
+            trace_logger=trace_logger,
+            sl_threshold_sec=sl_threshold_sec,
+            arrival_times=arrival_times,
+            deterministic_rate_per_sec=deterministic_rate_per_sec,
+        )
+    elif config.general.mode == "endogenous_B":
+        sim = ModeBSimulation(
+            env=env,
+            config=config,
+            seed=seed,
+            rep=rep,
+            trace_logger=trace_logger,
+            sl_threshold_sec=sl_threshold_sec,
+            order_times=order_times,
+            return_visit_times=return_visit_times,
+            seed_initial_stock=seed_initial_stock,
+        )
+    else:
+        raise ValueError(
+            f"Invalid simulation mode {config.general.mode!r}; expected one of {sorted(VALID_MODES)}"
+        )
 
     horizon_sec = float(config.general.horizon_days) * SECONDS_PER_DAY
     env.run(until=horizon_sec)
     result = sim.finalize()
 
-    if result.little_queue_diff > little_law_tol or result.little_queue_diff_full > little_law_tol:
+    if not result.order_conservation_ok:
         raise RuntimeError(
-            "Finite-horizon Little's Law invariant violated: "
-            f"diff_window={result.little_queue_diff:.3e}, "
-            f"diff_full={result.little_queue_diff_full:.3e} > tol={little_law_tol:.3e}"
+            "Order conservation invariant violated: "
+            f"expected={result.order_conservation_expected}, "
+            f"observed={result.order_conservation_observed}"
+        )
+
+    little_checks = (
+        ("queue_window", result.little_queue_diff),
+        ("queue_full", result.little_queue_diff_full),
+        ("dock_window", result.little_dock_diff),
+        ("dock_full", result.little_dock_diff_full),
+        ("shelf_window", result.little_shelf_diff),
+        ("shelf_full", result.little_shelf_diff_full),
+    )
+    violated = [(name, diff) for name, diff in little_checks if diff > little_law_tol]
+    if violated:
+        detail = ", ".join(f"{name}={diff:.3e}" for name, diff in violated)
+        raise RuntimeError(
+            f"Finite-horizon Little's Law invariant violated ({detail} > tol={little_law_tol:.3e})"
         )
 
     return result

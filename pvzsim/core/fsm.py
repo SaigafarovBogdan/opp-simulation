@@ -122,6 +122,9 @@ CUSTOMER_TRANSITIONS: Mapping[tuple[str, str], str] = MappingProxyType(
         ("QUEUED_2", "start_service_2"): "AT_COUNTER_2",
         ("AT_COUNTER_2", "complete_handover"): "DONE",
         ("AT_COUNTER_2", "complete_return"): "DONE",
+        ("AT_COUNTER_2", "split_and_wait"): "WAITING_DELIVERY",
+        ("AT_COUNTER_2", "split_and_leave"): "LEFT_NOT_READY",
+        ("AT_COUNTER_2", "start_fitting"): "FITTING",
     }
 )
 

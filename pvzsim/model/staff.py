@@ -64,6 +64,7 @@ class TaskQueue:
         trace_logger: TraceLogger | None = None,
         on_queue_change: Callable[[float, int], None] | None = None,
         on_task_wait: Callable[[Task, float], None] | None = None,
+        on_task_enq: Callable[[Task, float], None] | None = None,
         dispatch_policy: str = "non_preemptive_steps",
         aging_alpha: float = 0.0,
     ) -> None:
@@ -71,6 +72,7 @@ class TaskQueue:
         self.trace_logger: TraceLogger | None = trace_logger
         self.on_queue_change: Callable[[float, int], None] | None = on_queue_change
         self.on_task_wait: Callable[[Task, float], None] | None = on_task_wait
+        self.on_task_enq: Callable[[Task, float], None] | None = on_task_enq
         if dispatch_policy not in {"non_preemptive_steps", "aging", "preemptive_resume"}:
             raise ValueError(f"Invalid dispatch_policy {dispatch_policy!r}")
         if not math.isfinite(float(aging_alpha)) or float(aging_alpha) < 0.0:
@@ -150,6 +152,8 @@ class TaskQueue:
             )
 
         self._notify_queue_change(now_f)
+        if self.on_task_enq is not None:
+            self.on_task_enq(task, now_f)
         self._notify_signal()
 
     def requeue(self, task: Task, now: float) -> None:
@@ -161,7 +165,8 @@ class TaskQueue:
         self._sojourn_start[key] = now_f
         if key not in self._seq_by_id:
             self._seq_by_id[key] = self._next_seq()
-        if all(item is not task for item in self._items):
+        added = all(item is not task for item in self._items)
+        if added:
             self._items.append(task)
         q_len = self.length
 
@@ -183,6 +188,8 @@ class TaskQueue:
             )
 
         self._notify_queue_change(now_f)
+        if added and self.on_task_enq is not None:
+            self.on_task_enq(task, now_f)
         self._notify_signal()
 
     def cancel(self, task: Task, now: float, reason: str = "cancelled") -> bool:
@@ -365,6 +372,8 @@ class StaffAgent:
         self._agent_hard_closed: bool = False
         self._agent_serve_queued: bool = False
         self._local_wake: simpy.Event = env.event()
+        if self.pool._on_staff_state is not None:
+            self.pool._on_staff_state(float(env.now), emp_cfg.emp_id, EMPLOYEE_INITIAL_STATE)
         self.process: simpy.Process = env.process(self._run())
 
     @property
@@ -393,7 +402,10 @@ class StaffAgent:
         dt = max(0.0, now_f - self._last_state_change)
         self.time_by_state[self.fsm.state] = self.time_by_state.get(self.fsm.state, 0.0) + dt
         self._last_state_change = now_f
-        return self.fsm.trigger(event=event, t=now_f, station=station, meta=meta)
+        new_state = self.fsm.trigger(event=event, t=now_f, station=station, meta=meta)
+        if self.pool._on_staff_state is not None:
+            self.pool._on_staff_state(now_f, self.emp_cfg.emp_id, new_state)
+        return new_state
 
     def finalize_stats(self, now: float) -> dict[str, float]:
         """Accumulate elapsed time in current state up to `now` and return `time_by_state`."""
@@ -428,7 +440,9 @@ class StaffAgent:
             return True
         if math.isinf(shift_end) or now < shift_end:
             return False
-        if self._is_serve_queued() and self.pool.queue.length > 0:
+        if self._is_serve_queued() and (
+            self.pool.queue.length > 0 or self.pool.active_external_holds > 0
+        ):
             return False
         return True
 
@@ -441,6 +455,8 @@ class StaffAgent:
             station=station,
             meta={"task_id": task.task_id, "kind": task.kind},
         )
+        if self.pool._on_staff_bind is not None:
+            self.pool._on_staff_bind(float(now), self.emp_cfg.emp_id, task)
         if self.trace_logger is not None:
             step_name = task.steps[task.i].name if task.i < len(task.steps) else ""
             self.trace_logger.log(
@@ -583,7 +599,10 @@ class StaffAgent:
                         yield self.env.timeout(0.0)
                     if self._is_hard_closed():
                         break
-                    if not (self._is_serve_queued() and self.pool.queue.length > 0):
+                    if not (
+                        self._is_serve_queued()
+                        and (self.pool.queue.length > 0 or self.pool.active_external_holds > 0)
+                    ):
                         break
 
                 task = self.pool.queue.pop_next(self.env.now)
@@ -599,14 +618,19 @@ class StaffAgent:
                 if self._is_hard_closed():
                     break
                 if not math.isinf(shift_end) and now >= shift_end:
-                    break
+                    if not (
+                        self._is_serve_queued()
+                        and (self.pool.queue.length > 0 or self.pool.active_external_holds > 0)
+                    ):
+                        break
 
                 events: list[simpy.Event] = [
                     self.pool.queue.wait_signal(),
                     self.pool.close_signal(),
+                    self.pool.external_hold_signal(),
                     self._local_wake,
                 ]
-                if not math.isinf(shift_end):
+                if not math.isinf(shift_end) and shift_end > now:
                     events.append(self.env.timeout(max(0.0, shift_end - now)))
                 yield self.env.any_of(events)
         finally:
@@ -671,24 +695,32 @@ class StaffPool:
         horizon_sec: float = 0.0,
         on_queue_change: Callable[[float, int], None] | None = None,
         on_task_wait: Callable[[Task, float], None] | None = None,
+        on_task_enq: Callable[[Task, float], None] | None = None,
+        on_staff_state: Callable[[float, str, str], None] | None = None,
+        on_staff_bind: Callable[[float, str, Task], None] | None = None,
     ) -> None:
         self.env: simpy.Environment = env
         self.staff_cfg: StaffConfig = staff_cfg
         self.trace_logger: TraceLogger | None = trace_logger
         self.round_the_clock: bool = round_the_clock
         self.horizon_sec: float = float(horizon_sec)
+        self._on_staff_state: Callable[[float, str, str], None] | None = on_staff_state
+        self._on_staff_bind: Callable[[float, str, Task], None] | None = on_staff_bind
 
         self.hard_closed: bool = False
         self.serve_queued_active: bool = False
         self.closed_at: float | None = None
         self._close_event: simpy.Event = env.event()
         self._started_task_ids: set[int] = set()
+        self._active_external_holds: int = 0
+        self._external_hold_event: simpy.Event = env.event()
 
         self.queue: TaskQueue = TaskQueue(
             env=env,
             trace_logger=trace_logger,
             on_queue_change=on_queue_change,
             on_task_wait=on_task_wait,
+            on_task_enq=on_task_enq,
             dispatch_policy=staff_cfg.dispatch_policy,
             aging_alpha=staff_cfg.aging_alpha,
         )
@@ -707,6 +739,28 @@ class StaffPool:
     def close_signal(self) -> simpy.Event:
         """Return a SimPy event fired when the pool closes for the day."""
         return self._close_event
+
+    @property
+    def active_external_holds(self) -> int:
+        """Number of active external holds (e.g., customers in FittingRooms) keeping serve_queued open."""
+        return self._active_external_holds
+
+    def external_hold_signal(self) -> simpy.Event:
+        """Return a SimPy event fired when an external hold is released."""
+        return self._external_hold_event
+
+    def acquire_external_hold(self) -> None:
+        """Increment active external holds counter."""
+        self._active_external_holds += 1
+
+    def release_external_hold(self) -> None:
+        """Decrement active external holds counter and notify waiting staff agents."""
+        self._active_external_holds = max(0, self._active_external_holds - 1)
+        if not self._external_hold_event.triggered:
+            self._external_hold_event.succeed()
+        self._external_hold_event = self.env.event()
+        for agent in self.agents:
+            agent._wake()
 
     def mark_task_started(self, task: Task) -> bool:
         """Record first start of `task`; return True only on the very first start."""

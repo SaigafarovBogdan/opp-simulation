@@ -382,10 +382,11 @@ def test_mode_a_not_ready_and_validation_errors() -> None:
     assert res.left_not_ready_count == res.arrivals_total
     assert res.served_count == 0
 
-    # endogenous_B not implemented in Stage 3
-    cfg_b = ScenarioConfig.default_ozon()
-    with pytest.raises(NotImplementedError):
-        run(cfg_b)
+    # endogenous_B runs in Stage 8; invalid mode raises ValueError
+    cfg_bad = ScenarioConfig.default_ozon()
+    cfg_bad.general.mode = "unknown_mode"
+    with pytest.raises(ValueError):
+        run(cfg_bad)
 
     # Invalid trace_level
     with pytest.raises(ValueError):

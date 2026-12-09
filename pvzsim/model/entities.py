@@ -185,8 +185,13 @@ class Parcel:
     entity_id: str = ""
     created_at: float = 0.0
     arrived_at: float | None = None
+    ready_at: float | None = None
+    shelved_at: float | None = None
     ready_event: simpy.Event | None = None
     in_overflow: bool = False
+    shipment_id: str | None = None
+    scan_duration: float = 0.0
+    shelve_duration: float = 0.0
     trace_logger: TraceLogger | None = field(default=None, repr=False)
     fsm: FSM = field(init=False, repr=False)
 
@@ -205,6 +210,20 @@ class Parcel:
     def state(self) -> str:
         """Return current FSM state of the parcel."""
         return self.fsm.state
+
+    @property
+    def dock_to_ready(self) -> float | None:
+        """Return elapsed time from dock arrival to `ready_event`, or None."""
+        if self.arrived_at is None or self.ready_at is None:
+            return None
+        return float(self.ready_at) - float(self.arrived_at)
+
+    @property
+    def dock_to_stock(self) -> float | None:
+        """Return elapsed time from dock arrival to `SHELVED`, or None."""
+        if self.arrived_at is None or self.shelved_at is None:
+            return None
+        return float(self.shelved_at) - float(self.arrived_at)
 
     def can_trigger(self, event: str) -> bool:
         """Return True iff `event` is legal in the parcel's current state."""
@@ -229,11 +248,14 @@ class Order:
     parcel_count: int = 1
     created_at: float = 0.0
     arrived_at: float | None = None
+    ready_at: float | None = None
+    shelved_at: float | None = None
     ready_event: simpy.Event | None = None
     in_overflow: bool = False
     entity_id: str = ""
     shipment_id: str | None = None
     customer_id: int | None = None
+    order_index: int = 0
     parcels: list[Parcel] = field(default_factory=list)
     trace_logger: TraceLogger | None = field(default=None, repr=False)
     fsm: FSM = field(init=False, repr=False)
@@ -256,6 +278,20 @@ class Order:
     def state(self) -> str:
         """Return current FSM state of the order."""
         return self.fsm.state
+
+    @property
+    def dock_to_ready(self) -> float | None:
+        """Return elapsed time from dock arrival to order `ready_event`, or None."""
+        if self.arrived_at is None or self.ready_at is None:
+            return None
+        return float(self.ready_at) - float(self.arrived_at)
+
+    @property
+    def dock_to_stock(self) -> float | None:
+        """Return elapsed time from dock arrival to all parcels `SHELVED`, or None."""
+        if self.arrived_at is None or self.shelved_at is None:
+            return None
+        return float(self.shelved_at) - float(self.arrived_at)
 
     def can_trigger(self, event: str) -> bool:
         """Return True iff `event` is legal in the order's current state."""
@@ -283,6 +319,14 @@ class Shipment:
     entity_id: str = ""
     flight_id: str = ""
     is_outbound: bool = False
+    cutoff_time: float = 0.0
+    departure_time: float = 0.0
+    delay_sec: float = 0.0
+    cancelled: bool = False
+    unload_duration: float = 0.0
+    outbound_prep_duration: float = 0.0
+    day_index: int = 0
+    shipment_index: int = 0
     trace_logger: TraceLogger | None = field(default=None, repr=False)
     fsm: FSM = field(init=False, repr=False)
 
