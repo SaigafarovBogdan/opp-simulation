@@ -1602,7 +1602,7 @@ def _priority_inputs(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if not (len(lambdas) == len(service_means) == len(service_second_moments)):
         raise ValueError("lambdas, service_means and service_second_moments must have equal lengths")
-    if not lambdas:
+    if len(lambdas) == 0:
         raise ValueError("At least one priority class is required")
     lam = np.asarray(lambdas, dtype=float)
     means = np.asarray(service_means, dtype=float)
@@ -1728,11 +1728,12 @@ def solve_mt_g_infinity(
             # scipy quadrature is deterministic and supports all sampler wrappers.
             total += float(rate * integrate.quad(lambda u: max(0.0, 1.0 - float(sampler.cdf(float(t) - u))), lo, hi, epsabs=1e-9, epsrel=1e-8)[0])
         values.append(total)
+    _trap_fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
     return {
         "model": "M_t/G/infinity",
         "grid_sec": tuple(float(x) for x in grid),
         "mean_occupied": tuple(values),
-        "integral": float(np.trapz(np.asarray(values), grid)) if len(grid) > 1 else 0.0,
+        "integral": float(_trap_fn(np.asarray(values), grid)) if len(grid) > 1 else 0.0,
         "breakpoints": tuple(float(x) for x in breaks),
     }
 

@@ -75,6 +75,7 @@ class Task:
     on_step_complete: Callable[[Task, Step, float], None] | None = None
     on_done: Callable[[Task, float], None] | None = None
     on_start: Callable[[Task, float], None] | None = None
+    should_skip_step: Callable[[Task, Step], bool] | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in VALID_TASK_KINDS:

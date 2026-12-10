@@ -636,18 +636,18 @@ class StatsCollector:
     def _sum_queue_wait_in_interval(self, win_start: float, win_end: float) -> float:
         if win_end <= win_start:
             return 0.0
-        total = 0.0
+        terms: list[float] = []
         for t_enq, t_deq in self._closed_queue_intervals:
             lo = max(t_enq, win_start)
             hi = min(t_deq, win_end)
             if hi > lo:
-                total += hi - lo
+                terms.append(hi - lo)
         for t_enq in self._active_queue_enq.values():
             lo = max(t_enq, win_start)
             hi = win_end
             if hi > lo:
-                total += hi - lo
-        return float(total)
+                terms.append(hi - lo)
+        return float(math.fsum(terms))
 
     def compute_staff_time_by_state(self, t_end: float) -> dict[str, float]:
         """Compute finalized time spent by all employees in each state over ``[warmup_end, t_end]``."""

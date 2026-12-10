@@ -91,6 +91,8 @@ ORDER_TRANSITIONS: Mapping[tuple[str, str], str] = MappingProxyType(
         ("RESERVED_FOR_HANDOUT", "handover"): "HANDED_OVER",
         ("RESERVED_FOR_HANDOUT", "refuse"): "REFUSED",
         ("RESERVED_FOR_HANDOUT", "release_reservation"): "SHELVED",
+        ("RESERVED_FOR_HANDOUT", "release_to_accepted"): "ACCEPTED",
+        ("RESERVED_FOR_HANDOUT", "overflow_return"): "RETURN_TO_WH",
         ("REFUSED", "move_to_return"): "RETURN_TO_WH",
         ("EXPIRED", "move_to_return"): "RETURN_TO_WH",
         ("RETURN_TO_WH", "return_shipment"): "RETURNED_TO_WH",

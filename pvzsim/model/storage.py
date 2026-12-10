@@ -1186,19 +1186,78 @@ class Storage:
         return True
 
     def release_reservation(self, item: StorageItem, now: float | None = None) -> bool:
-        """Release a `RESERVED_FOR_HANDOUT` item back to `SHELVED`."""
+        """Release a `RESERVED_FOR_HANDOUT` item back to shelves, overflow, accepted, or return."""
         now_f = self._resolve_now(now)
         self._ensure_registered(item)
 
-        def _release_unit(u: StorageItem) -> None:
+        def _trigger_ready_if_needed(u: StorageItem) -> None:
+            if u.ready_event is not None and not u.ready_event.triggered:
+                u.ready_event.succeed()
+
+        def _release_unit(u: StorageItem) -> str:
+            if u.state != "RESERVED_FOR_HANDOUT":
+                raise IllegalTransitionError(
+                    f"Illegal FSM transition for {u.entity_id!r}: "
+                    f"state={u.state!r}, event='release_reservation'"
+                )
             self._leave_zone(u, now_f)
+            slots = _item_slots(u)
             target_zone = "overflow" if u.in_overflow else "shelf"
-            if target_zone == "shelf" and self.available_shelf_slots < _item_slots(u):
-                if self.overflow_policy == "OVERFLOW_ZONE":
+            if target_zone == "shelf" and self.available_shelf_slots < slots:
+                policy = self.overflow_policy
+                if policy == "OVERFLOW_ZONE":
                     u.in_overflow = True
-                    target_zone = "overflow"
+                    u.transition("release_reservation", now_f, station="shelves")
+                    self._enter_zone(u, "overflow", now_f)
+                    _trigger_ready_if_needed(u)
+                    return "SHELVED"
+                if policy == "PARTIAL":
+                    u.in_overflow = False
+                    u.transition("overflow_return", now_f, station="returns")
+                    self._enter_zone(u, "return", now_f)
+                    self.partial_return_count += slots
+                    return "RETURN_TO_WH"
+                # BLOCK: cannot exceed K_s; return to dock/accepted staging until shelf space frees
+                u.in_overflow = False
+                u.transition("release_to_accepted", now_f, station="dock")
+                self._enter_zone(u, "dock", now_f)
+                return "ACCEPTED"
+
             u.transition("release_reservation", now_f, station="shelves")
             self._enter_zone(u, target_zone, now_f)
+            _trigger_ready_if_needed(u)
+            return "SHELVED"
+
+        def _sync_parent_after_release(parent: Order) -> None:
+            if not parent.parcels:
+                return
+            states = [p.state for p in parent.parcels]
+            if all(st == "RETURN_TO_WH" for st in states) and parent.can_trigger("overflow_return"):
+                parent.in_overflow = False
+                parent.transition("overflow_return", now_f, station="returns")
+            elif all(st == "ACCEPTED" for st in states) and parent.can_trigger("release_to_accepted"):
+                parent.in_overflow = False
+                parent.transition("release_to_accepted", now_f, station="dock")
+            elif any(st == "SHELVED" for st in states) and parent.can_trigger("release_reservation"):
+                parent.in_overflow = any(p.in_overflow for p in parent.parcels)
+                parent.transition("release_reservation", now_f, station="shelves")
+            if (
+                any(st == "SHELVED" for st in states)
+                and all(
+                    st in ("SHELVED", "RETURN_TO_WH", "RETURNED_TO_WH", "EXPIRED", "REFUSED", "HANDED_OVER")
+                    for st in states
+                )
+            ):
+                _trigger_ready_if_needed(parent)
+
+        if (
+            isinstance(item, Order)
+            and not item.parcels
+            and item.state == "RESERVED_FOR_HANDOUT"
+            and self.overflow_policy == "PARTIAL"
+            and 0 < self.available_shelf_slots < int(item.parcel_count)
+        ):
+            self._materialize_order_parcels(item, now_f)
 
         if isinstance(item, Order) and item.parcels:
             reserved = [p for p in item.parcels if p.state == "RESERVED_FOR_HANDOUT"]
@@ -1208,14 +1267,15 @@ class Storage:
                 )
             for p in reserved:
                 _release_unit(p)
-            if item.can_trigger("release_reservation"):
-                item.transition("release_reservation", now_f, station="shelves")
+            _sync_parent_after_release(item)
             self._log_stock(now_f, item.entity_id, "shelves", "release_reservation", {"slots": len(reserved)})
             return True
 
         _release_unit(item)
         if isinstance(item, Parcel):
-            self._sync_parent_order_state(item.order_id, "release_reservation", now_f, "shelves")
+            parent = self.orders.get(item.order_id)
+            if parent is not None:
+                _sync_parent_after_release(parent)
         self._log_stock(now_f, item.entity_id, "shelves", "release_reservation", {"slots": _item_slots(item)})
         return True
 
@@ -1310,17 +1370,17 @@ class Storage:
     ) -> float:
         if win_end <= win_start:
             return 0.0
-        total = 0.0
+        terms: list[float] = []
         for t_en, t_ex, w in closed:
             lo = max(t_en, win_start)
             hi = min(t_ex, win_end)
             if hi > lo:
-                total += float(w) * (hi - lo)
+                terms.append(float(w) * (hi - lo))
         for t_en, w in active.values():
             lo = max(t_en, win_start)
             if win_end > lo:
-                total += float(w) * (win_end - lo)
-        return float(total)
+                terms.append(float(w) * (win_end - lo))
+        return float(math.fsum(terms))
 
     def shelf_integral(self, t_end: float | None = None) -> float:
         end_val = self._resolve_now(t_end)

@@ -623,7 +623,7 @@ class ModeASimulation:
             if t_arr > now:
                 yield self.env.timeout(t_arr - now)
             now = float(self.env.now)
-            if not self._is_within_open_hours(now):
+            if not self._is_within_open_hours(now) or self.pool.is_zero_cap_break_active(now):
                 continue
 
             customer, u_balk = self._sample_customer(idx, now)
@@ -1282,6 +1282,12 @@ class LogisticsController:
             if accepted:
                 self._schedule_shelving(accepted, shipment=shipment, now=done_t)
 
+        def _should_skip_receive_step(_task: Task, step: Step) -> bool:
+            if step.name == "SCAN":
+                parcel = step.meta.get("parcel")
+                return isinstance(parcel, Parcel) and parcel.state not in ("AT_DOCK", "RECEIVING")
+            return False
+
         task = Task(
             task_id=task_id,
             kind="receive",
@@ -1292,6 +1298,7 @@ class LogisticsController:
             on_start=_on_start,
             on_step_complete=_on_step_complete,
             on_done=_on_done,
+            should_skip_step=_should_skip_receive_step,
         )
         self.pool.enqueue(task)
         return task
@@ -1425,6 +1432,12 @@ class LogisticsController:
             if remaining:
                 self._start_wait_and_reshelve(remaining, shipment)
 
+        def _should_skip_shelve_step(_task: Task, step: Step) -> bool:
+            if step.name == "SHELVE":
+                parcel = step.meta.get("parcel")
+                return isinstance(parcel, Parcel) and parcel.state != "ACCEPTED"
+            return False
+
         task = Task(
             task_id=task_id,
             kind="shelve",
@@ -1433,6 +1446,7 @@ class LogisticsController:
             steps=steps,
             entity=shipment if shipment is not None else pending[0],
             on_step_complete=_on_step_complete,
+            should_skip_step=_should_skip_shelve_step,
         )
         self.pool.enqueue(task)
         return task
@@ -2429,6 +2443,8 @@ class ModeBSimulation:
             return
         if not self.round_the_clock and not self.is_open:
             return
+        if self.pool.is_zero_cap_break_active(now):
+            return
 
         cust_idx = self._cust_seq
         self._cust_seq += 1
@@ -2535,10 +2551,15 @@ class ModeBSimulation:
     def _release_customer_reservations(self, customer: Customer, now: float) -> None:
         reserved = self._customer_reserved_units.pop(customer.entity_id, [])
         changed = False
+        accepted_released: list[Parcel] = []
         for u in reserved:
             if u.state == "RESERVED_FOR_HANDOUT":
                 self.storage.release_reservation(u, now=now)
                 changed = True
+                if isinstance(u, Parcel) and u.state == "ACCEPTED":
+                    accepted_released.append(u)
+        if accepted_released and (self.round_the_clock or self.is_open):
+            self.logistics._schedule_shelving(accepted_released, shipment=None, now=now)
         if changed:
             self._on_stock_change(now)
 
@@ -2888,9 +2909,9 @@ class ModeBSimulation:
                 ctx["branch"] = "READY"
 
             ctx["pending"] = pending_units
+            d_search = self._compute_scaled_search_duration(ready_units, durs["search"])
             reserved = self._reserve_units(customer, ready_units, done_t)
             ctx["reserved"] = reserved
-            d_search = self._compute_scaled_search_duration(reserved, durs["search"])
             t_obj.steps.append(Step("SEARCH", d_search, safe_point_after=False))
             if not customer.wants_fitting:
                 final_step = (
@@ -3058,10 +3079,14 @@ class ModeBSimulation:
             self.stats.record_start_service_2(now, customer.entity_id, float(customer.t_enq_2 or now))
 
             ready_now, _ = self._classify_order_units(order)
+            d_search = (
+                self._compute_scaled_search_duration(ready_now, durs["search"])
+                if ready_now
+                else durs["search"]
+            )
             reserved = self._reserve_units(customer, ready_now, now)
             ctx["reserved"] = reserved
             if reserved:
-                d_search = self._compute_scaled_search_duration(reserved, durs["search"])
                 t_obj.steps.append(Step("SEARCH", d_search, safe_point_after=False))
                 if not (customer.wants_fitting and customer.entity_id not in self._customer_fitted):
                     final_step = (

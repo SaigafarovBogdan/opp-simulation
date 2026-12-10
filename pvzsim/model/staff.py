@@ -369,9 +369,13 @@ class StaffAgent:
         self._active_step_process: simpy.Process | None = None
         self._preempt_requested: bool = False
         self._on_shift: bool = False
+        self._current_break_end: float | None = None
         self._agent_hard_closed: bool = False
         self._agent_serve_queued: bool = False
         self._local_wake: simpy.Event = env.event()
+        self._schedule_windows: list[tuple[float, float, float | None, float | None]] = (
+            self._build_shift_windows()
+        )
         if self.pool._on_staff_state is not None:
             self.pool._on_staff_state(float(env.now), emp_cfg.emp_id, EMPLOYEE_INITIAL_STATE)
         self.process: simpy.Process = env.process(self._run())
@@ -385,6 +389,35 @@ class StaffAgent:
     def is_on_shift(self) -> bool:
         """Return True when the employee is currently on shift (not `OFF_SHIFT`)."""
         return self._on_shift and self.fsm.state != "OFF_SHIFT"
+
+    @property
+    def is_on_break(self) -> bool:
+        """Return True when the employee is currently in `ON_BREAK`."""
+        return self.fsm.state == "ON_BREAK"
+
+    @property
+    def is_available(self) -> bool:
+        """Return True when the employee is on shift and available (not `ON_BREAK`)."""
+        return self.is_on_shift and self.fsm.state != "ON_BREAK"
+
+    def is_scheduled_active(self, now: float) -> bool:
+        """Return True if `now` falls inside a scheduled shift interval for this agent."""
+        if self.round_the_clock:
+            return True
+        if self._is_hard_closed():
+            return False
+        now_f = float(now)
+        return any(s0 <= now_f < s1 for s0, s1, _, _ in self._schedule_windows)
+
+    def is_in_break_window(self, now: float) -> bool:
+        """Return True if `zero_cap` breaks apply and `now` is inside a break window."""
+        if self.round_the_clock or self.pool.staff_cfg.break_policy != "zero_cap":
+            return False
+        now_f = float(now)
+        return any(
+            b0 is not None and b1 is not None and b0 <= now_f < b1
+            for _, _, b0, b1 in self._schedule_windows
+        )
 
     def _wake(self) -> None:
         if not self._local_wake.triggered:
@@ -506,13 +539,51 @@ class StaffAgent:
             meta={"task_id": task.task_id, "kind": task.kind, "reason": reason},
         )
 
+    def _should_take_break_now(
+        self,
+        now: float,
+        break_start: float | None,
+        break_end: float | None,
+        break_done: bool,
+    ) -> bool:
+        if self.round_the_clock or self.pool.staff_cfg.break_policy != "zero_cap":
+            return False
+        if break_done or break_start is None or break_end is None:
+            return False
+        return break_start <= now < break_end
+
+    @staticmethod
+    def _advance_skippable_steps(task: Task) -> None:
+        if task.should_skip_step is None:
+            return
+        while task.i < len(task.steps) and task.should_skip_step(task, task.steps[task.i]):
+            task.remaining = None
+            task.i += 1
+
     def _execute_task(
         self,
         task: Task,
         shift_end: float,
+        *,
+        break_start: float | None = None,
+        break_end: float | None = None,
+        break_done: bool = False,
     ) -> Generator[simpy.Event, Any, str]:
+        self._advance_skippable_steps(task)
+        if task.i >= len(task.steps):
+            now_t = float(self.env.now)
+            if self.pool.mark_task_started(task) and task.on_start is not None:
+                task.on_start(task, now_t)
+            self.pool.clear_task_started(task)
+            if task.on_done is not None:
+                task.on_done(task, now_t)
+            return "done"
+
         station = self._bind_task(task, float(self.env.now))
         while task.i < len(task.steps):
+            self._advance_skippable_steps(task)
+            if task.i >= len(task.steps):
+                break
             step = task.steps[task.i]
             work_time = task.remaining if task.remaining is not None else step.duration
             task.remaining = None
@@ -525,11 +596,16 @@ class StaffAgent:
                 done_t = float(self.env.now)
                 if task.on_step_complete is not None:
                     task.on_step_complete(task, step, done_t)
+                self._advance_skippable_steps(task)
                 if task.i < len(task.steps) and step.safe_point_after:
                     if not math.isinf(shift_end) and done_t == shift_end:
                         if self.pool.queue.length > 0 and not self._is_serve_queued():
                             yield self.env.timeout(0.0)
-                    if self._should_end_shift_now(done_t, shift_end) or self.pool.has_higher_prio(task):
+                    if (
+                        self._should_end_shift_now(done_t, shift_end)
+                        or self._should_take_break_now(done_t, break_start, break_end, break_done)
+                        or self.pool.has_higher_prio(task)
+                    ):
                         self._unbind_task(
                             task,
                             done_t,
@@ -558,6 +634,7 @@ class StaffAgent:
                 task.i += 1
                 if task.on_step_complete is not None:
                     task.on_step_complete(task, step, now_t)
+                self._advance_skippable_steps(task)
                 if task.i < len(task.steps):
                     self._unbind_task(
                         task,
@@ -582,11 +659,17 @@ class StaffAgent:
             task.on_done(task, done_t)
         return "done"
 
-    def _run_shift(self, shift_end: float) -> Generator[simpy.Event, Any, None]:
+    def _run_shift(
+        self,
+        shift_end: float,
+        break_start: float | None = None,
+        break_end: float | None = None,
+    ) -> Generator[simpy.Event, Any, None]:
         start_t = float(self.env.now)
         self._transition("start_shift", start_t, station="counter")
         self._transition("ready", start_t, station="counter")
         self._on_shift = True
+        break_done = False
 
         try:
             while True:
@@ -605,11 +688,65 @@ class StaffAgent:
                     ):
                         break
 
+                if self._should_take_break_now(now, break_start, break_end, break_done):
+                    assert break_end is not None
+                    self._transition("start_break", now, station="counter")
+                    self._current_break_end = break_end
+                    try:
+                        while True:
+                            cur = float(self.env.now)
+                            if self._is_hard_closed():
+                                break
+                            if not math.isinf(shift_end) and cur >= shift_end:
+                                break
+                            if cur >= break_end:
+                                break
+                            wake_t = (
+                                min(break_end, shift_end)
+                                if not math.isinf(shift_end)
+                                else break_end
+                            )
+                            b_events: list[simpy.Event] = [
+                                self.pool.close_signal(),
+                                self._local_wake,
+                                self.env.timeout(max(0.0, wake_t - cur)),
+                            ]
+                            yield self.env.any_of(b_events)
+                    finally:
+                        self._current_break_end = None
+                    break_done = True
+                    wake_now = float(self.env.now)
+                    if (
+                        not math.isinf(shift_end)
+                        and wake_now >= shift_end
+                        and (self.pool.queue.length > 0 or self.pool.active_external_holds > 0)
+                        and not self._is_serve_queued()
+                        and not self._is_hard_closed()
+                    ):
+                        yield self.env.timeout(0.0)
+                        wake_now = float(self.env.now)
+                    if self._is_hard_closed():
+                        break
+                    if not math.isinf(shift_end) and wake_now >= shift_end:
+                        if not (
+                            self._is_serve_queued()
+                            and (self.pool.queue.length > 0 or self.pool.active_external_holds > 0)
+                        ):
+                            break
+                    self._transition("end_break", wake_now, station="counter")
+                    continue
+
                 task = self.pool.queue.pop_next(self.env.now)
                 if task is not None:
                     self.current_task = task
                     try:
-                        yield from self._execute_task(task, shift_end)
+                        yield from self._execute_task(
+                            task,
+                            shift_end,
+                            break_start=break_start,
+                            break_end=break_end,
+                            break_done=break_done,
+                        )
                     finally:
                         self.current_task = None
                     continue
@@ -623,6 +760,8 @@ class StaffAgent:
                         and (self.pool.queue.length > 0 or self.pool.active_external_holds > 0)
                     ):
                         break
+                if self._should_take_break_now(now, break_start, break_end, break_done):
+                    continue
 
                 events: list[simpy.Event] = [
                     self.pool.queue.wait_signal(),
@@ -630,19 +769,31 @@ class StaffAgent:
                     self.pool.external_hold_signal(),
                     self._local_wake,
                 ]
+                deadlines: list[float] = []
                 if not math.isinf(shift_end) and shift_end > now:
-                    events.append(self.env.timeout(max(0.0, shift_end - now)))
+                    deadlines.append(shift_end)
+                if (
+                    self.pool.staff_cfg.break_policy == "zero_cap"
+                    and not self.round_the_clock
+                    and not break_done
+                    and break_start is not None
+                    and break_end is not None
+                    and break_start > now
+                ):
+                    deadlines.append(break_start)
+                if deadlines:
+                    events.append(self.env.timeout(max(0.0, min(deadlines) - now)))
                 yield self.env.any_of(events)
         finally:
+            self._current_break_end = None
             end_t = float(self.env.now)
             if self.fsm.state != "OFF_SHIFT":
                 self._transition("end_shift", end_t, station="counter")
             self._on_shift = False
 
-    def _iter_shifts(self) -> Generator[tuple[float, float], None, None]:
+    def _build_shift_windows(self) -> list[tuple[float, float, float | None, float | None]]:
         if self.round_the_clock:
-            yield (0.0, math.inf)
-            return
+            return [(0.0, math.inf, None, None)]
 
         n_days = (
             1
@@ -653,21 +804,34 @@ class StaffAgent:
             self.emp_cfg.shifts,
             key=lambda s: s.start_sec,
         )
+        windows: list[tuple[float, float, float | None, float | None]] = []
         for day in range(n_days):
             if self.emp_cfg.weekdays is not None and (day % 7) not in self.emp_cfg.weekdays:
                 continue
-            day_base = day * SECONDS_PER_DAY
+            day_base = float(day) * SECONDS_PER_DAY
             for shift in sorted_shifts:
                 s_start = day_base + float(shift.start_sec)
                 s_end = day_base + float(shift.end_sec)
                 if s_end <= s_start:
                     continue
                 if self.horizon_sec > 0.0 and s_start >= self.horizon_sec:
-                    return
-                yield (s_start, s_end)
+                    return windows
+                b_start: float | None = None
+                b_end: float | None = None
+                if shift.break_start_sec is not None and shift.break_end_sec is not None:
+                    raw_b0 = max(s_start, day_base + float(shift.break_start_sec))
+                    raw_b1 = min(s_end, day_base + float(shift.break_end_sec))
+                    if raw_b1 > raw_b0:
+                        b_start = raw_b0
+                        b_end = raw_b1
+                windows.append((s_start, s_end, b_start, b_end))
+        return windows
+
+    def _iter_shifts(self) -> Generator[tuple[float, float, float | None, float | None], None, None]:
+        yield from self._schedule_windows
 
     def _run(self) -> Generator[simpy.Event, Any, None]:
-        for shift_start, shift_end in self._iter_shifts():
+        for shift_start, shift_end, break_start, break_end in self._iter_shifts():
             now = float(self.env.now)
             if shift_start > now:
                 yield self.env.timeout(shift_start - now)
@@ -680,7 +844,7 @@ class StaffAgent:
             self._reset_day_close_flags()
             if now >= shift_end:
                 continue
-            yield from self._run_shift(shift_end)
+            yield from self._run_shift(shift_end, break_start=break_start, break_end=break_end)
 
 
 class StaffPool:
@@ -786,7 +950,7 @@ class StaffPool:
             agent for agent in self.agents
             if agent.current_task is not None
             and agent._active_step_process is not None
-            and agent.is_on_shift
+            and agent.is_available
         ]
         if not candidates:
             return
@@ -815,9 +979,35 @@ class StaffPool:
         """Return number of active tasks currently waiting in `TaskQueue`."""
         return self.queue.length
 
+    def available_staff_count(self) -> int:
+        """Return number of employees currently on shift and available (not `ON_BREAK`)."""
+        return sum(1 for agent in self.agents if agent.is_available)
+
     def active_staff_count(self) -> int:
-        """Return number of employees currently on shift."""
-        return sum(1 for agent in self.agents if agent.is_on_shift)
+        """Return number of employees currently available on shift (excluding `ON_BREAK`)."""
+        return self.available_staff_count()
+
+    def is_zero_cap_break_active(self, now: float | None = None) -> bool:
+        """Return True iff `break_policy == 'zero_cap'`, not round-the-clock,
+        zero employees are available at `now`, and at least one employee is in a break window / `ON_BREAK`.
+        """
+        if self.round_the_clock or self.staff_cfg.break_policy != "zero_cap":
+            return False
+        now_f = float(self.env.now if now is None else now)
+        any_in_break = False
+        available = 0
+        for agent in self.agents:
+            in_break_win = agent.is_in_break_window(now_f)
+            on_active_break = (
+                agent.fsm.state == "ON_BREAK"
+                and (agent._current_break_end is None or now_f < agent._current_break_end)
+            )
+            if on_active_break or in_break_win:
+                any_in_break = True
+                continue
+            if agent.is_available or agent.is_scheduled_active(now_f):
+                available += 1
+        return any_in_break and available == 0
 
     def cancel_all_queued(self, now: float, reason: str = "hard_close") -> list[Task]:
         """Cancel all active tasks currently waiting in `TaskQueue`."""
