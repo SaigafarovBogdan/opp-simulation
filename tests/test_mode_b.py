@@ -20,10 +20,7 @@ def _make_deterministic_mode_b_config(
     *,
     horizon_days: float = 1.0,
     warmup_days: float = 0.0,
-    round_the_clock: bool = False,
-    close_policy: str = "serve_queued",
-    open_sec: float = 9.0 * SECONDS_PER_HOUR,
-    close_sec: float = 21.0 * SECONDS_PER_HOUR,
+    shift: ShiftInterval | None = None,
     n_staff: int = 2,
     flights: list[FlightSchedule] | None = None,
     notify_at: str = "shelve",
@@ -51,10 +48,6 @@ def _make_deterministic_mode_b_config(
     cfg.general.mode = "endogenous_B"
     cfg.general.horizon_days = horizon_days
     cfg.general.warmup_days = warmup_days
-    cfg.general.round_the_clock = round_the_clock
-    cfg.general.close_policy = close_policy
-    cfg.general.open_sec = open_sec
-    cfg.general.close_sec = close_sec
 
     cfg.arrivals.breaks_sec = [0.0, SECONDS_PER_DAY]
     cfg.arrivals.rates_visit_per_sec = [10.0 / SECONDS_PER_HOUR]
@@ -89,13 +82,8 @@ def _make_deterministic_mode_b_config(
     cfg.customer.p_refusal = p_refusal
     cfg.customer.p_retry = p_retry
 
-    shifts = (
-        [ShiftInterval(start_sec=0.0, end_sec=SECONDS_PER_DAY)]
-        if round_the_clock
-        else [ShiftInterval(start_sec=open_sec, end_sec=close_sec)]
-    )
     cfg.staff.employees = [
-        EmployeeConfig(emp_id=f"E{i+1}", name=f"Emp {i+1}", shifts=list(shifts))
+        EmployeeConfig(emp_id=f"E{i+1}", name=f"Emp {i+1}", shifts=[shift or ShiftInterval()])
         for i in range(n_staff)
     ]
 
@@ -204,125 +192,84 @@ def test_flight_shift_10am_to_18pm_sensitivity() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Close policies (serve_queued vs hard_close) with queues, fitting, waiting
+# 2. Shift closing with queues, fitting, and customers waiting for delivery
 # ---------------------------------------------------------------------------
 
 
-def test_close_policy_serve_queued_vs_hard_close_mode_b() -> None:
-    """serve_queued serves queued customers in overtime while clearing WAITING_DELIVERY;
-    hard_close cancels queued + waiting customers without losing any orders.
-    """
-    # Order 1 arrives on F1 at 10:00 (ready at 10:30), Order 2 arrives on F2 at 20:55 (only 5 min before CLOSE=21:00)
-    # Order 1 customer arrives late at 20:59 (queued at CLOSE=21:00 with 120s service).
-    # Order 2 customer arrives early at 20:54, sees NOT_READY with ETA=20:56 < 21:00, enters WAITING_DELIVERY,
-    # Wait: make F2 arrive at 21:10 (after CLOSE!) with delay 0, wait -> if ETA=20:59:30 < 21:00,
-    # e.g. F2 scheduled at 20:58 (delay 300s -> actual 21:03 after CLOSE!), so customer enters WAITING_DELIVERY
-    # at 20:54 and is still in WAITING_DELIVERY at 21:00 CLOSE!
+def test_shift_close_drains_queue_and_releases_delivery_waiters() -> None:
+    """Queued customers are served after closing, while customers waiting for delivery leave."""
     flights = [
         FlightSchedule(flight_id="F1", arrival_sec=10.0 * 3600, cutoff_sec=8.0 * 3600, is_outbound=False),
         FlightSchedule(flight_id="F2", arrival_sec=20.95 * 3600, cutoff_sec=18.0 * 3600, is_outbound=False),
     ]
 
-    def _run_case(close_policy: str):
-        cfg = _make_deterministic_mode_b_config(
-            horizon_days=2.0,
-            warmup_days=0.0,
-            close_policy=close_policy,
-            n_staff=1,
-            flights=flights,
-            p_early_visit=0.0,
-            wait_policy="informed",
-            eta_max_wait_sec=1800.0,
-            identify_mean=40.0,
-            search_mean=40.0,
-            handover_mean=40.0,
-            unload_mean=600.0,  # 10 min unload -> F2 at 20:57 can't finish before 21:00!
-            scan_mean=30.0,
-            shelve_mean=30.0,
-        )
-        # Order 1 at t=1000 (F1:D0), Order 2 at t=12*3600 (F2:D0 -> arrives 20:57, ETA=21:08? wait:
-        # for uninformed, customer always enters WAITING_DELIVERY!)
-        cfg.customer.wait_policy = "uninformed"
-        cfg.customer.delivery_patience = DistConfig(family="det", mean=10000.0, scv=0.0)
-        # Trigger customer for Order 1 at 20:59 and Order 2 early at 20:54 via p_early_visit=1.0
-        # Actually use explicit order_times & return_visit_times? Even cleaner: let Order 1 & 2 come at 20:59 and 20:58,
-        # or test queue + WAITING_DELIVERY cleanly via return_visit_times at 20:59:30 + early Order 2 at 20:57!
-        cfg.arrivals.p_early_visit = 1.0
-        return run(
-            cfg,
-            seed=10,
-            rep=0,
-            trace_level="full",
-            order_times=[7.0 * 3600, 12.0 * 3600],
-            return_visit_times=[20.99 * 3600],  # arrives at 20:59:24 -> queued at CLOSE=21:00!
-        )
-
-    res_sq = _run_case("serve_queued")
-    res_hc = _run_case("hard_close")
-
-    assert res_sq.order_conservation_ok is True
-    assert res_hc.order_conservation_ok is True
-    assert res_sq.little_queue_diff_full < 1e-6
-    assert res_sq.little_dock_diff_full < 1e-6
-    assert res_sq.little_shelf_diff_full < 1e-6
-    assert res_hc.little_queue_diff_full < 1e-6
-
-    # Under serve_queued: overtime >= 0, queued customer is served, waiting_delivery leaves at CLOSE
-    assert res_sq.overtime_sec > 0.0
-    assert res_sq.served_count > res_hc.served_count
-    assert res_sq.left_at_close_count >= 1  # WAITING_DELIVERY cleared at CLOSE
-
-    # Under hard_close: overtime == 0, both queued and waiting_delivery exit LEFT_AT_CLOSE
-    assert res_hc.overtime_sec == pytest.approx(0.0)
-    assert res_hc.left_at_close_count >= res_sq.left_at_close_count
-    assert res_hc.trace_events is not None
-    assert any(
-        ev.kind == "fsm" and ev.data.get("to") == "LEFT_AT_CLOSE"
-        for ev in res_hc.trace_events
+    cfg = _make_deterministic_mode_b_config(
+        horizon_days=2.0,
+        n_staff=1,
+        flights=flights,
+        p_early_visit=1.0,
+        wait_policy="uninformed",
+        delivery_patience_mean=10000.0,
+        identify_mean=40.0,
+        search_mean=40.0,
+        handover_mean=40.0,
+        unload_mean=600.0,  # F2 at 20:57 can't finish before 21:00.
+        scan_mean=30.0,
+        shelve_mean=30.0,
+    )
+    close_t = 21.0 * SECONDS_PER_HOUR
+    res = run(
+        cfg,
+        seed=10,
+        trace_level="full",
+        order_times=[7.0 * 3600, 12.0 * 3600],
+        return_visit_times=[20.99 * 3600, close_t],
     )
 
+    assert res.order_conservation_ok
+    assert res.little_queue_diff_full < 1e-6
+    assert res.little_dock_diff_full < 1e-6
+    assert res.little_shelf_diff_full < 1e-6
+    assert res.overtime_sec > 0.0
+    assert res.left_at_close_count >= 1
+    assert res.trace_events is not None
+    assert any(
+        ev.kind == "fsm" and ev.data.get("from") == "WAITING_DELIVERY"
+        and ev.data.get("to") == "LEFT_AT_CLOSE" and ev.t == close_t
+        for ev in res.trace_events
+    )
+    assert any(ev.kind == "end" and ev.data.get("outcome") == "DONE" and ev.t > close_t for ev in res.trace_events)
+    assert not any(ev.kind == "spawn" and ev.ent.startswith("C:") and ev.t == close_t for ev in res.trace_events)
 
-def test_fitting_across_close_serve_queued_vs_hard_close() -> None:
-    """Customer in FITTING at CLOSE finishes QUEUED_2 under serve_queued, or releases reservation under hard_close."""
+
+def test_fitting_completes_across_shift_close() -> None:
+    """A customer in the fitting room can finish the pickup after the shift ends."""
     flights = [
         FlightSchedule(flight_id="F1", arrival_sec=10.0 * 3600, cutoff_sec=8.0 * 3600, is_outbound=False),
     ]
 
-    def _run_fitting(close_policy: str):
-        cfg = _make_deterministic_mode_b_config(
-            horizon_days=1.0,
-            close_policy=close_policy,
-            open_sec=9.0 * 3600,
-            close_sec=12.0 * 3600,  # close shortly after customer enters fitting
-            n_staff=1,
-            flights=flights,
-            p_fitting=1.0,
-            fitting_mean=300.0,
-            identify_mean=10.0,
-            search_mean=10.0,
-            handover_mean=20.0,
-        )
-        # Put order in at 7:00 -> ready ~10:00:30 -> customer visits in [10:00:30, 12:00).
-        # Force visit right before 12:00 by setting breaks=[11:58, 12:00].
-        cfg.arrivals.breaks_sec = [11.97 * 3600, 12.0 * 3600]
-        cfg.arrivals.rates_visit_per_sec = [1.0 / 3600.0]
-        return run(cfg, seed=5, rep=0, trace_level="full", order_times=[7.0 * 3600])
+    cfg = _make_deterministic_mode_b_config(
+        horizon_days=1.0,
+        shift=ShiftInterval(9.0 * 3600, 12.0 * 3600),
+        n_staff=1,
+        flights=flights,
+        p_fitting=1.0,
+        fitting_mean=300.0,
+        identify_mean=10.0,
+        search_mean=10.0,
+        handover_mean=20.0,
+    )
+    # Put the order in at 07:00; force a visit shortly before closing at 12:00.
+    cfg.arrivals.breaks_sec = [11.97 * 3600, 12.0 * 3600]
+    cfg.arrivals.rates_visit_per_sec = [1.0 / 3600.0]
+    res = run(cfg, seed=5, trace_level="full", order_times=[7.0 * 3600])
 
-    r_sq = _run_fitting("serve_queued")
-    r_hc = _run_fitting("hard_close")
-
-    assert r_sq.order_conservation_ok is True
-    assert r_hc.order_conservation_ok is True
-    assert r_sq.served_count == 1
-    assert r_sq.overtime_sec > 0.0
-    assert r_sq.order_state_counts.get("HANDED_OVER", 0) == 1
-
-    assert r_hc.served_count == 0
-    assert r_hc.left_at_close_count == 1
-    assert r_hc.overtime_sec == pytest.approx(0.0)
-    # Released reservation returns parcel cleanly to SHELVED
-    assert r_hc.order_state_counts.get("RESERVED_FOR_HANDOUT", 0) == 0
-    assert r_hc.order_state_counts.get("SHELVED", 0) == 1
+    assert res.order_conservation_ok
+    assert res.served_count == 1
+    assert res.left_at_close_count == 0
+    assert res.overtime_sec > 0.0
+    assert res.order_state_counts.get("HANDED_OVER", 0) == 1
+    assert res.order_state_counts.get("RESERVED_FOR_HANDOUT", 0) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +289,7 @@ def test_partial_ready_split_pickup_with_and_without_fitting(wants_fitting: bool
     ]
     cfg = _make_deterministic_mode_b_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         n_staff=2,
         flights=flights,
         notify_at="shelve",
@@ -387,7 +334,7 @@ def test_partial_ready_split_pickup_fitting_split_and_leave() -> None:
     ]
     cfg = _make_deterministic_mode_b_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         n_staff=2,
         flights=flights,
         notify_at="shelve",
@@ -434,7 +381,7 @@ def test_partial_ready_wait_all_and_leave_all() -> None:
     def _run_partial(policy: str):
         cfg = _make_deterministic_mode_b_config(
             horizon_days=1.0,
-            round_the_clock=True,
+            shift=ShiftInterval(0.0, SECONDS_PER_DAY),
             n_staff=2,
             flights=flights,
             notify_at="shelve",
@@ -484,7 +431,7 @@ def test_wait_policy_informed_vs_uninformed() -> None:
     # Case 1: informed, arrives at ~100s (ETA ~ 1030s -> wait ~930s > eta_max_wait=120s), will_retry=True
     cfg_inf = _make_deterministic_mode_b_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         n_staff=1,
         flights=flights,
         wait_policy="informed",
@@ -507,7 +454,7 @@ def test_wait_policy_informed_vs_uninformed() -> None:
     # Case 2: uninformed with short patience (20s) -> ABANDONED_WAIT
     cfg_uninf_short = _make_deterministic_mode_b_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         n_staff=1,
         flights=flights,
         wait_policy="uninformed",
@@ -528,7 +475,7 @@ def test_wait_policy_informed_vs_uninformed() -> None:
     # Case 3: uninformed with long patience (5000s) -> waits for delivery and gets served
     cfg_uninf_long = _make_deterministic_mode_b_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         n_staff=1,
         flights=flights,
         wait_policy="uninformed",
@@ -556,7 +503,6 @@ def test_return_only_visits_do_not_create_orders() -> None:
     """Return-only visits (class 2) process cleanly without mutating Storage order count."""
     cfg = _make_deterministic_mode_b_config(
         horizon_days=1.0,
-        round_the_clock=False,
         return_only_share=1.0,
         n_staff=1,
     )

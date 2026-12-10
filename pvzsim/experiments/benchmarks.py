@@ -45,6 +45,7 @@ from pvzsim.model.config import (
     ScenarioConfig,
     StaffConfig,
 )
+from pvzsim.model.schedule import daily_open_windows, employee_shifts_on_day, iter_open_windows
 
 if TYPE_CHECKING:
     from pvzsim.runtime.trace import TraceEvent
@@ -655,14 +656,9 @@ def solve_erlang_a(
 def staff_schedule_to_breaks(
     staff_cfg: StaffConfig,
     horizon_sec: float,
-    *,
-    round_the_clock: bool = False,
 ) -> tuple[list[float], list[int]]:
     """Convert ``StaffConfig`` shift schedule on ``[0, horizon_sec]`` into ``(breaks_sec, c_values)``."""
     h = _validate_positive("horizon_sec", horizon_sec)
-    if round_the_clock:
-        return [0.0, h], [len(staff_cfg.employees)]
-
     n_days = max(1, math.ceil(h / SECONDS_PER_DAY))
     emp_intervals: list[list[tuple[float, float]]] = []
     pts: set[float] = {0.0, h}
@@ -670,11 +666,9 @@ def staff_schedule_to_breaks(
     for emp in staff_cfg.employees:
         intervals: list[tuple[float, float]] = []
         for day in range(n_days):
-            if emp.weekdays is not None and (day % 7) not in emp.weekdays:
-                continue
             day_base = float(day) * SECONDS_PER_DAY
-            for sh in emp.shifts:
-                s = max(0.0, day_base + float(sh.start_sec))
+            for sh in employee_shifts_on_day(emp, day):
+                s = day_base + float(sh.start_sec)
                 e = min(h, day_base + float(sh.end_sec))
                 if e > s:
                     intervals.append((s, e))
@@ -709,18 +703,17 @@ def arrivals_to_breaks(
     arr_cfg: ArrivalsConfig,
     horizon_sec: float,
     *,
-    open_sec: float = 0.0,
-    close_sec: float = SECONDS_PER_DAY,
-    round_the_clock: bool = False,
+    staff_cfg: StaffConfig | None = None,
     kind: Literal["visit", "order"] = "visit",
 ) -> tuple[list[float], list[float]]:
-    """Expand ``ArrivalsConfig`` over ``[0, horizon_sec]`` into ``(breaks_sec, rates_per_sec)``."""
+    """Expand a flow profile, restricting visits to shift windows when staff is supplied."""
     h = _validate_positive("horizon_sec", horizon_sec)
     n_days = max(1, math.ceil(h / SECONDS_PER_DAY))
     n_weekdays = len(arr_cfg.weekday_mults)
 
     breaks_out: list[float] = [0.0]
     rates_out: list[float] = []
+    b_arr = np.asarray(arr_cfg.breaks_sec, dtype=float)
 
     for day_idx in range(n_days):
         day_base = float(day_idx) * SECONDS_PER_DAY
@@ -728,16 +721,19 @@ def arrivals_to_breaks(
             break
         wd_idx = (day_idx % n_weekdays) if n_weekdays > 0 else 0
         rates, _ = daily_rates(arr_cfg, day_idx, kind=kind, rng_cox=None, weekday_index=wd_idx)
+        windows = (
+            daily_open_windows(staff_cfg, day_idx)
+            if staff_cfg is not None and kind == "visit"
+            else [(0.0, SECONDS_PER_DAY)]
+        )
 
         day_pts: set[float] = {day_base, min(h, day_base + SECONDS_PER_DAY)}
         for b in arr_cfg.breaks_sec:
             t_abs = day_base + float(b)
             if day_base <= t_abs <= min(h, day_base + SECONDS_PER_DAY):
                 day_pts.add(t_abs)
-        if not round_the_clock:
-            for bound in (day_base + float(open_sec), day_base + float(close_sec)):
-                if day_base <= bound <= min(h, day_base + SECONDS_PER_DAY):
-                    day_pts.add(bound)
+        for window in windows:
+            day_pts.update(day_base + bound for bound in window if day_base + bound <= h)
 
         sorted_day = sorted(day_pts)
         for i in range(len(sorted_day) - 1):
@@ -745,16 +741,16 @@ def arrivals_to_breaks(
             if b_end - a <= 1e-12:
                 continue
             mid_local = 0.5 * (a + b_end) - day_base
-            if not round_the_clock and not (float(open_sec) <= mid_local < float(close_sec)):
+            if (
+                b_arr.size < 2
+                or not (b_arr[0] <= mid_local < b_arr[-1])
+                or not any(start <= mid_local < end for start, end in windows)
+            ):
                 rate = 0.0
             else:
-                b_arr = np.asarray(arr_cfg.breaks_sec, dtype=float)
-                if b_arr.size < 2 or mid_local < b_arr[0] or mid_local >= b_arr[-1]:
-                    rate = 0.0
-                else:
-                    idx = int(np.searchsorted(b_arr, mid_local, side="right")) - 1
-                    idx = max(0, min(idx, len(rates) - 1))
-                    rate = float(rates[idx])
+                idx = int(np.searchsorted(b_arr, mid_local, side="right")) - 1
+                idx = max(0, min(idx, len(rates) - 1))
+                rate = float(rates[idx])
 
             if abs(a - breaks_out[-1]) <= 1e-12:
                 breaks_out.append(b_end)
@@ -827,7 +823,7 @@ def _parse_c_input(
 ) -> tuple[Callable[[float], int], list[float], bool]:
     """Return ``(c_eval_fn, interior_breaks, is_piecewise_const)``."""
     if isinstance(c_fn_or_breaks, StaffConfig):
-        b_c, v_c = staff_schedule_to_breaks(c_fn_or_breaks, t_end, round_the_clock=False)
+        b_c, v_c = staff_schedule_to_breaks(c_fn_or_breaks, t_end)
         c_fn_or_breaks = (b_c, v_c)
 
     if isinstance(c_fn_or_breaks, (int, np.integer)) and not isinstance(c_fn_or_breaks, bool):
@@ -1436,10 +1432,10 @@ def run_simple_simpy_resource(
 
     arr_cfg = config.arrivals
     cust_cfg = config.customer
-    round_the_clock = bool(config.general.round_the_clock)
+    open_week = [daily_open_windows(config.staff, day_idx) for day_idx in range(7)]
 
     if arrival_times is not None:
-        schedule = sorted(float(t) for t in arrival_times if 0.0 <= float(t) < horizon_sec)
+        schedule = sorted(t for t in map(float, arrival_times) if 0.0 <= t < horizon_sec)
     else:
         n_days = max(1, math.ceil(config.general.horizon_days))
         n_weekdays = len(arr_cfg.weekday_mults)
@@ -1449,16 +1445,14 @@ def run_simple_simpy_resource(
             rng_cox = make_rng(seed, rep, "cox", day_idx) if arr_cfg.cox_cv > 0.0 else None
             wd_idx = (day_idx % n_weekdays) if n_weekdays > 0 else 0
             rates, _ = daily_rates(arr_cfg, day_idx, kind="visit", rng_cox=rng_cox, weekday_index=wd_idx)
-            local_t = nhpp_by_inversion(arr_cfg.breaks_sec, rates, rng_arr)
-            if local_t.size == 0:
+            base = float(day_idx) * SECONDS_PER_DAY
+            day_t = nhpp_by_inversion(arr_cfg.breaks_sec, rates, rng_arr) + base
+            if day_t.size == 0:
                 continue
-            day_t = local_t + float(day_idx) * SECONDS_PER_DAY
-            if not round_the_clock:
-                open_t = float(day_idx) * SECONDS_PER_DAY + float(config.general.open_sec)
-                close_t = float(day_idx) * SECONDS_PER_DAY + float(config.general.close_sec)
-                day_t = day_t[(day_t >= open_t) & (day_t < close_t)]
-            if day_t.size > 0:
-                chunks.append(day_t)
+            for start, end in open_week[day_idx % 7]:
+                open_t = day_t[(day_t >= base + start) & (day_t < base + end)]
+                if open_t.size > 0:
+                    chunks.append(open_t)
         if chunks:
             merged = np.concatenate(chunks)
             merged = merged[(merged >= 0.0) & (merged < horizon_sec)]
@@ -1507,6 +1501,12 @@ def run_simple_simpy_resource(
 
     def _arrivals_proc() -> Any:
         for idx, t_arr in enumerate(schedule):
+            if arrival_times is not None:
+                # Keep the index of each explicit time, as Mode A does for its RNG stream.
+                day_idx = int(t_arr // SECONDS_PER_DAY)
+                tod = t_arr - day_idx * SECONDS_PER_DAY
+                if not any(start <= tod < end for start, end in open_week[day_idx % 7]):
+                    continue
             now = float(env.now)
             if t_arr > now:
                 yield env.timeout(t_arr - now)
@@ -1550,12 +1550,10 @@ def run_simple_simpy_resource(
     env.run(until=horizon_sec)
 
     busy_total = busy_acc.integral(horizon_sec)
-    if round_the_clock:
-        on_shift_total = float(c_val) * max(0.0, horizon_sec - warmup_end)
-    else:
-        open_dur = max(0.0, float(config.general.close_sec) - float(config.general.open_sec))
-        n_days = max(1, math.ceil(config.general.horizon_days))
-        on_shift_total = float(c_val) * open_dur * float(n_days)
+    on_shift_total = c_val * sum(
+        max(0.0, end - max(start, warmup_end))
+        for start, end in iter_open_windows(config.staff, horizon_sec)
+    )
     idle_total = max(0.0, on_shift_total - busy_total)
     staff_time_by_state = {
         "SERVING_SESSION": busy_total,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Callable, Generator, Sequence
 from typing import Any
 
@@ -12,9 +13,10 @@ import simpy
 from pvzsim.core.arrivals import daily_rates, nhpp_by_inversion
 from pvzsim.core.distributions import DistributionSampler, effective_moments, make_sampler
 from pvzsim.core.rng import make_rng
-from pvzsim.core.stats import BUSY_EMPLOYEE_STATES, RunResult, StatsCollector
-from pvzsim.model.config import SECONDS_PER_DAY, FlightSchedule, ScenarioConfig
+from pvzsim.core.stats import RunResult, StatsCollector
+from pvzsim.model.config import SECONDS_PER_DAY, FlightSchedule, ScenarioConfig, StaffConfig
 from pvzsim.model.entities import Customer, Order, Parcel, Shipment, Step, Task
+from pvzsim.model.schedule import daily_open_windows, iter_open_windows
 from pvzsim.model.staff import StaffPool
 from pvzsim.model.storage import Storage, StorageItem
 from pvzsim.runtime.trace import TraceLogger
@@ -37,42 +39,171 @@ def _sample_discrete_pmf(pmf: dict[int, float], rng: np.random.Generator) -> int
 def _sample_tod_from_profile_u(
     breaks_sec: Sequence[float],
     rates_per_sec: Sequence[float],
-    win_low: float,
-    win_high: float,
+    windows: Sequence[tuple[float, float]],
     u: float,
 ) -> float:
-    """Deterministically invert truncated piecewise-constant rate profile on ``[win_low, win_high)``."""
-    lo = float(win_low)
-    hi = float(win_high)
-    if hi <= lo:
-        return lo
+    """Invert the visit profile over the union of open portions of a day."""
     u_clamped = min(1.0 - 1e-12, max(0.0, float(u)))
 
     segs: list[tuple[float, float, float]] = []
     total_mass = 0.0
-    for b0_raw, b1_raw, r_raw in zip(breaks_sec[:-1], breaks_sec[1:], rates_per_sec):
-        a = max(lo, float(b0_raw))
-        b = min(hi, float(b1_raw))
-        r = max(0.0, float(r_raw))
-        if b > a and r > 0.0:
-            mass = r * (b - a)
-            segs.append((a, b, mass))
-            total_mass += mass
+    for lo, hi in windows:
+        for b0, b1, rate in zip(breaks_sec[:-1], breaks_sec[1:], rates_per_sec):
+            a = max(lo, float(b0))
+            b = min(hi, float(b1))
+            if b > a and rate > 0.0:
+                mass = float(rate) * (b - a)
+                if mass > 0.0:
+                    segs.append((a, b, mass))
+                    total_mass += mass
 
-    if total_mass <= 0.0 or not segs:
-        val = lo + u_clamped * (hi - lo)
-        return min(val, math.nextafter(hi, lo))
+    if not segs:
+        if len(windows) == 1:
+            lo, hi = windows[0]
+            return min(lo + u_clamped * (hi - lo), math.nextafter(hi, lo))
+        segs = [(lo, hi, hi - lo) for lo, hi in windows]
+        total_mass = sum(mass for _, _, mass in segs)
 
     target = u_clamped * total_mass
     cum = 0.0
-    n_segs = len(segs)
     for idx, (a, b, mass) in enumerate(segs):
-        if cum + mass >= target or idx == n_segs - 1:
-            frac = min(1.0, max(0.0, (target - cum) / mass)) if mass > 0.0 else 0.0
-            val = a + frac * (b - a)
-            return min(max(val, lo), math.nextafter(hi, lo))
+        if target < cum + mass or idx == len(segs) - 1:
+            frac = min(1.0, max(0.0, (target - cum) / mass))
+            return min(a + frac * (b - a), math.nextafter(b, a))
         cum += mass
-    return min(lo, math.nextafter(hi, lo))
+    raise ValueError("Cannot sample a visit without an open window")
+
+
+class _OpeningSchedule:
+    """Shift-derived calendar for dispatch boundaries and visit scheduling."""
+
+    def __init__(self, staff: StaffConfig, horizon: float) -> None:
+        self.horizon = horizon
+        self.windows = list(iter_open_windows(staff, horizon))
+        self._starts = [start for start, _ in self.windows]
+        self._week = [daily_open_windows(staff, day) for day in range(7)]
+
+    def window_at(self, t: float) -> tuple[float, float] | None:
+        idx = bisect_right(self._starts, t) - 1
+        if idx >= 0 and t < self.windows[idx][1]:
+            return self.windows[idx]
+        return None
+
+    def day_windows(
+        self, day: int, lo: float = 0.0, hi: float = SECONDS_PER_DAY
+    ) -> list[tuple[float, float]]:
+        return [
+            (max(lo, start), min(hi, end))
+            for start, end in self._week[day % 7]
+            if min(hi, end) > max(lo, start)
+        ]
+
+    def first_open_day(
+        self, day: int, lo: float = 0.0
+    ) -> tuple[int, list[tuple[float, float]]] | None:
+        windows = self.day_windows(day, lo)
+        if windows:
+            return day, windows
+        for next_day in range(day + 1, day + 8):
+            windows = self._week[next_day % 7]
+            if windows:
+                return next_day, windows
+        return None
+
+    def close_after(self, t: float) -> float | None:
+        """Return the actual next close, which can fall beyond the simulation horizon."""
+        window = self.window_at(t)
+        if window is None or window[1] < self.horizon:
+            return None if window is None else window[1]
+
+        day_f, tod = divmod(self.horizon, SECONDS_PER_DAY)
+        day = int(day_f)
+        for next_day in range(day, day + 8):
+            end = next((hi for lo, hi in self._week[next_day % 7] if lo <= tod < hi), None)
+            if end is None:
+                return next_day * SECONDS_PER_DAY + tod
+            if end < SECONDS_PER_DAY:
+                return next_day * SECONDS_PER_DAY + end
+            tod = 0.0
+        return math.inf
+
+
+class _BoundaryTimeout(simpy.Event):
+    """Run a facility boundary before ordinary work, flight, and visit events at that time."""
+
+    def __init__(self, env: simpy.Environment, delay: float) -> None:
+        super().__init__(env)
+        self._ok = True
+        self._value = None
+        env.schedule(self, priority=simpy.events.URGENT, delay=delay)
+
+
+def _record_overtime(stats: StatsCollector, pool: StaffPool, now: float) -> None:
+    if pool.closed_at is not None:
+        stats.record_overtime(pool.last_work_at(now), pool.closed_at)
+
+
+def _run_facility_clock(
+    env: simpy.Environment,
+    opening: _OpeningSchedule,
+    pool: StaffPool,
+    trace_logger: TraceLogger,
+    *,
+    stats: StatsCollector | None = None,
+    on_open: Callable[[float], None] | None = None,
+    on_close: Callable[[], None] | None = None,
+) -> Generator[simpy.Event, Any, None]:
+    for start, end in opening.windows:
+        if end <= env.now:
+            continue
+        if start > env.now:
+            yield _BoundaryTimeout(env, start - env.now)
+
+        now = float(env.now)
+        if stats is not None:
+            _record_overtime(stats, pool, now)
+        pool.open_now(now)
+        day = int(start // SECONDS_PER_DAY)
+        trace_logger.log(now, "signal", "CLOCK", "entrance", {"signal": "OPEN", "day": day})
+        if on_open is not None:
+            on_open(now)
+
+        if end >= opening.horizon:
+            return
+        yield _BoundaryTimeout(env, end - now)
+
+        now = float(env.now)
+        pool.close_now(end)
+        day = int(math.nextafter(end, -math.inf) // SECONDS_PER_DAY)
+        trace_logger.log(now, "signal", "CLOCK", "entrance", {"signal": "CLOSE", "day": day})
+        if on_close is not None:
+            on_close()
+
+
+def _sample_nhpp_visits(
+    config: ScenarioConfig,
+    opening: _OpeningSchedule,
+    seed: int,
+    rep: int,
+    stream: str,
+    share: float = 1.0,
+) -> list[float]:
+    """Generate with the original daily RNG streams, then drop visits outside shifts."""
+    arr_cfg = config.arrivals
+    times: list[float] = []
+    for day in range(math.ceil(opening.horizon / SECONDS_PER_DAY)):
+        windows = opening.day_windows(day)
+        if not windows:
+            continue
+        rng = make_rng(seed, rep, stream, day)
+        rng_cox = make_rng(seed, rep, "cox", day) if arr_cfg.cox_cv > 0.0 else None
+        rates, _ = daily_rates(arr_cfg, day, kind="visit", rng_cox=rng_cox)
+        base = day * SECONDS_PER_DAY
+        day_times = nhpp_by_inversion(arr_cfg.breaks_sec, rates * share, rng) + base
+        for start, end in windows:
+            hi = min(opening.horizon, base + end)
+            times.extend(float(t) for t in day_times[(day_times >= base + start) & (day_times < hi)])
+    return times
 
 
 def _compute_balk_prob(queue_len: int, k_q: int, balk_gamma: float) -> float:
@@ -124,15 +255,16 @@ class ModeASimulation:
             self.horizon_sec,
             max(0.0, float(config.general.warmup_days) * SECONDS_PER_DAY),
         )
-        self.round_the_clock: bool = bool(config.general.round_the_clock)
+        self._opening = _OpeningSchedule(config.staff, self.horizon_sec)
+        self.env.process(self._clock_proc())
 
         self.stats: StatsCollector = StatsCollector(t_start=0.0, warmup_end=self.warmup_end)
         self.pool: StaffPool = StaffPool(
             env=env,
             staff_cfg=config.staff,
             trace_logger=self.trace_logger,
-            round_the_clock=self.round_the_clock,
             horizon_sec=self.horizon_sec,
+            on_task_enq=self._on_task_enq,
             on_task_wait=self._on_task_wait,
         )
         self.fitting_rooms: simpy.Resource | None = (
@@ -151,13 +283,8 @@ class ModeASimulation:
         self._sam_q_patience: DistributionSampler = make_sampler(config.customer.queue_patience)
         self._sam_d_patience: DistributionSampler = make_sampler(config.customer.delivery_patience)
 
-        self.is_open: bool = self.round_the_clock
         self._staff_warmup_snapshot: dict[str, float] | None = None
         self._active_watchers: dict[str, simpy.Event] = {}
-
-        # Overtime tracking per operational day (for serve_queued)
-        self._current_close_t: float | None = None
-        self._current_day_max_work_end: float = 0.0
 
         # Arrival schedule & customer registry
         self._arrival_schedule: list[float] = self._build_arrival_schedule()
@@ -166,9 +293,10 @@ class ModeASimulation:
         # Launch SimPy processes
         if self.warmup_end > 0.0 and self.warmup_end < self.horizon_sec:
             self.env.process(self._warmup_snapshot_proc())
-        if not self.round_the_clock:
-            self.env.process(self._clock_proc())
         self.env.process(self._customer_arrival_proc())
+
+    def _on_task_enq(self, task: Task, now: float) -> None:
+        self.stats.record_queue_enq(now, task.task_id)
 
     def _on_task_wait(self, task: Task, wait_sec: float) -> None:
         self.stats.record_queue_deq(float(self.env.now), task.task_id)
@@ -185,150 +313,24 @@ class ModeASimulation:
                 return []
             dt = 1.0 / rate
             out: list[float] = []
-            if self.round_the_clock:
-                t = 0.0
-                while t < self.horizon_sec:
+            for start, end in self._opening.windows:
+                t = start
+                while t < end:
                     out.append(t)
                     t += dt
-            else:
-                n_days = max(1, math.ceil(self.config.general.horizon_days))
-                for day_idx in range(n_days):
-                    day_base = day_idx * SECONDS_PER_DAY
-                    t = day_base + float(self.config.general.open_sec)
-                    day_close = min(
-                        self.horizon_sec, day_base + float(self.config.general.close_sec)
-                    )
-                    while t < day_close:
-                        out.append(t)
-                        t += dt
             return out
 
-        arr_cfg = self.config.arrivals
-        n_days = max(1, math.ceil(self.config.general.horizon_days))
-        n_weekdays = len(arr_cfg.weekday_mults)
-        all_chunks: list[np.ndarray] = []
-
-        for day_idx in range(n_days):
-            rng_arr = make_rng(self.seed, self.rep, "arrivals", day_idx)
-            rng_cox = (
-                make_rng(self.seed, self.rep, "cox", day_idx)
-                if arr_cfg.cox_cv > 0.0
-                else None
-            )
-            wd_idx = (day_idx % n_weekdays) if n_weekdays > 0 else 0
-            rates, _ = daily_rates(
-                arr_cfg,
-                day_idx,
-                kind="visit",
-                rng_cox=rng_cox,
-                weekday_index=wd_idx,
-            )
-            local_times = nhpp_by_inversion(arr_cfg.breaks_sec, rates, rng_arr)
-            if local_times.size == 0:
-                continue
-            day_times = local_times + float(day_idx) * SECONDS_PER_DAY
-            if not self.round_the_clock:
-                open_t = float(day_idx) * SECONDS_PER_DAY + float(self.config.general.open_sec)
-                close_t = float(day_idx) * SECONDS_PER_DAY + float(self.config.general.close_sec)
-                day_times = day_times[(day_times >= open_t) & (day_times < close_t)]
-            if day_times.size > 0:
-                all_chunks.append(day_times)
-
-        if not all_chunks:
-            return []
-        merged = np.concatenate(all_chunks)
-        merged = merged[(merged >= 0.0) & (merged < self.horizon_sec)]
-        merged.sort()
-        return [float(t) for t in merged]
+        return _sample_nhpp_visits(self.config, self._opening, self.seed, self.rep, "arrivals")
 
     def _warmup_snapshot_proc(self) -> Generator[simpy.Event, Any, None]:
         yield self.env.timeout(self.warmup_end)
         snap = self.pool.get_staff_stats(self.warmup_end)
         self._staff_warmup_snapshot = dict(snap["time_by_state"])
 
-    def _flush_day_overtime(self) -> None:
-        if (
-            self._current_close_t is not None
-            and self.config.general.close_policy == "serve_queued"
-            and self._current_day_max_work_end > self._current_close_t
-        ):
-            self.stats.record_overtime(
-                self._current_day_max_work_end, self._current_close_t
-            )
-        self._current_close_t = None
-        self._current_day_max_work_end = 0.0
-
     def _clock_proc(self) -> Generator[simpy.Event, Any, None]:
-        n_days = max(1, math.ceil(self.config.general.horizon_days))
-        open_sec = float(self.config.general.open_sec)
-        close_sec = float(self.config.general.close_sec)
-        hard_close = self.config.general.close_policy == "hard_close"
-
-        for day_idx in range(n_days):
-            day_base = float(day_idx) * SECONDS_PER_DAY
-            open_t = day_base + open_sec
-            close_t = day_base + close_sec
-
-            if open_t >= self.horizon_sec:
-                break
-            now = float(self.env.now)
-            if open_t > now:
-                yield self.env.timeout(open_t - now)
-
-            # Flush any overtime accumulated after previous day's CLOSE before opening
-            self._flush_day_overtime()
-
-            open_now = float(self.env.now)
-            self.is_open = True
-            self.pool.open_now(open_now)
-            self.trace_logger.log(
-                open_now,
-                "signal",
-                "CLOCK",
-                "entrance",
-                {"signal": "OPEN", "day": day_idx},
-            )
-
-            if close_t >= self.horizon_sec:
-                break
-            if close_t > open_now:
-                yield self.env.timeout(close_t - open_now)
-
-            close_now = float(self.env.now)
-            self.is_open = False
-            self._current_close_t = close_now
-            self._current_day_max_work_end = close_now
-
-            cancelled_tasks = self.pool.close_now(close_now, hard_close=hard_close)
-            self.trace_logger.log(
-                close_now,
-                "signal",
-                "CLOCK",
-                "entrance",
-                {
-                    "signal": "CLOSE",
-                    "day": day_idx,
-                    "close_policy": self.config.general.close_policy,
-                    "cancelled_count": len(cancelled_tasks),
-                },
-            )
-
-            for task in cancelled_tasks:
-                cust = task.entity
-                watcher_ev = self._active_watchers.pop(task.task_id, None)
-                if watcher_ev is not None and not watcher_ev.triggered:
-                    watcher_ev.succeed()
-                if isinstance(cust, Customer) and cust.can_trigger("hard_close"):
-                    cust.transition("hard_close", close_now, station="queue")
-                    cust.t_exit = close_now
-                    self.stats.record_left_at_close(close_now, cust.entity_id)
-                    self.trace_logger.log(
-                        close_now,
-                        "end",
-                        cust.entity_id,
-                        "queue",
-                        {"outcome": "LEFT_AT_CLOSE"},
-                    )
+        yield from _run_facility_clock(
+            self.env, self._opening, self.pool, self.trace_logger, stats=self.stats
+        )
 
     def _sample_customer(self, idx: int, arrival_time: float) -> tuple[Customer, float]:
         """Sample all random attributes of customer `idx` strictly at arrival (CRN)."""
@@ -448,7 +450,6 @@ class ModeASimulation:
                     steps=[Step("FITTING_LOCK", float(customer.service_durations["fitting"]))],
                     entity=None,
                 )
-                self.stats.record_queue_enq(float(self.env.now), lock_task.task_id)
                 self.pool.enqueue(lock_task)
             yield request
             acquired = True
@@ -461,13 +462,13 @@ class ModeASimulation:
                 customer.transition("finish_fitting", end, station="fitting")
             customer.t_enq_2 = end
             task = self._build_session_2_task(customer)
-            self.stats.record_queue_enq(end, task.task_id)
             self.pool.enqueue(task)
         finally:
             if acquired:
                 self.fitting_rooms.release(request)
             elif not request.triggered:
                 request.cancel()
+            self.pool.release_external_hold()
 
     def _build_mode_a_task(self, customer: Customer) -> Task:
         durs = customer.service_durations
@@ -523,8 +524,6 @@ class ModeASimulation:
         def _on_done(t_obj: Task, now: float) -> None:
             customer.t_end_1 = now
             customer.t_exit = now
-            if self._current_close_t is not None and now > self._current_day_max_work_end:
-                self._current_day_max_work_end = now
 
             if customer.is_not_ready and customer.visit_type != "return_only":
                 self.stats.record_not_ready_encounter(now, customer.entity_id)
@@ -540,6 +539,8 @@ class ModeASimulation:
                 return
 
             if customer.wants_fitting and customer.visit_type == "pickup" and not customer.is_not_ready:
+                # Keep closing staff available before the fitting process gets its first turn.
+                self.pool.acquire_external_hold()
                 self.env.process(self._fitting_proc(customer))
                 return
 
@@ -608,22 +609,15 @@ class ModeASimulation:
                 {"outcome": "ABANDONED_QUEUE"},
             )
 
-    def _is_within_open_hours(self, now: float) -> bool:
-        if self.round_the_clock:
-            return True
-        if self.is_open:
-            return True
-        day_idx = int(now // SECONDS_PER_DAY)
-        tod = now - float(day_idx) * SECONDS_PER_DAY
-        return float(self.config.general.open_sec) <= tod < float(self.config.general.close_sec)
-
     def _customer_arrival_proc(self) -> Generator[simpy.Event, Any, None]:
         for idx, t_arr in enumerate(self._arrival_schedule):
+            if self._opening.window_at(t_arr) is None:
+                continue
             now = float(self.env.now)
             if t_arr > now:
                 yield self.env.timeout(t_arr - now)
             now = float(self.env.now)
-            if not self._is_within_open_hours(now) or self.pool.is_zero_cap_break_active(now):
+            if self._opening.window_at(now) is None or self.pool.is_zero_cap_break_active(now):
                 continue
 
             customer, u_balk = self._sample_customer(idx, now)
@@ -663,7 +657,6 @@ class ModeASimulation:
             customer.transition("enqueue_1", now, station="queue")
             customer.t_enq_1 = now
             task = self._build_mode_a_task(customer)
-            self.stats.record_queue_enq(now, task.task_id)
             self.pool.enqueue(task)
 
             if math.isfinite(customer.patience_queue):
@@ -674,7 +667,7 @@ class ModeASimulation:
     def finalize(self) -> RunResult:
         """Finalize statistics, staff utilization, and Little's Law at `horizon_sec`."""
         t_end = float(self.env.now)
-        self._flush_day_overtime()
+        _record_overtime(self.stats, self.pool, t_end)
 
         end_staff = self.pool.get_staff_stats(t_end)["time_by_state"]
         if self._staff_warmup_snapshot is not None:
@@ -1063,7 +1056,7 @@ class LogisticsController:
         rep: int = 0,
         trace_logger: TraceLogger | None = None,
         seed_initial_stock: bool = True,
-        is_open: bool = True,
+        opening: _OpeningSchedule | None = None,
         on_stock_change: Callable[[float], None] | None = None,
         on_units_expired: Callable[[list[StorageItem], float], None] | None = None,
     ) -> None:
@@ -1077,8 +1070,9 @@ class LogisticsController:
         self.trace_logger: TraceLogger = (
             trace_logger if trace_logger is not None else TraceLogger(level="off")
         )
-        self.round_the_clock: bool = bool(config.general.round_the_clock)
-        self.is_open: bool = True if self.round_the_clock else bool(is_open)
+        self._opening = opening if opening is not None else _OpeningSchedule(
+            config.staff, float(config.general.horizon_days) * SECONDS_PER_DAY
+        )
         self.on_stock_change: Callable[[float], None] | None = on_stock_change
         self.on_units_expired: Callable[[list[StorageItem], float], None] | None = on_units_expired
 
@@ -1106,9 +1100,6 @@ class LogisticsController:
     def _next_task_id(self, prefix: str) -> str:
         self._task_seq += 1
         return f"L:{prefix}:{self._task_seq}"
-
-    def _should_defer_to_open(self) -> bool:
-        return (not self.round_the_clock) and (not self.is_open)
 
     def _active_and_queued_tasks(self, kind: str | None = None) -> list[Task]:
         tasks: list[Task] = []
@@ -1167,7 +1158,7 @@ class LogisticsController:
                 shipment.transition("finish_processing", now_f, station="dock")
             return
 
-        if self._should_defer_to_open():
+        if self._opening.window_at(now_f) is None:
             return
 
         at_dock_parcels = [
@@ -1556,15 +1547,14 @@ class LogisticsController:
                 shipment.transition("finish_processing", now_f, station="dock")
             return
 
-        if self._should_defer_to_open():
+        if self._opening.window_at(now_f) is None:
             return
 
         self._enqueue_outbound_prep(shipment)
 
     def on_open(self, now: float) -> None:
-        """Run daily `OPEN` expiry check and resume any carry-over dock/shelf/return work."""
+        """Check expiry and resume carry-over dock, shelf, and return work at `OPEN`."""
         now_f = float(now)
-        self.is_open = True
 
         # Cancel stale queued shelve/outbound tasks before scan_expired so expired units
         # are not shelved and tasks are cleanly rebuilt from current storage state.
@@ -1614,7 +1604,7 @@ class LogisticsController:
         if expired_units:
             self._enqueue_expired_return_prep(expired_units, now_f)
 
-        # 5. Resume any outbound shipments left in UNLOADING (e.g. due to overnight arrival / hard_close)
+        # 5. Resume any outbound shipments staged during the closure.
         covered_out = self._covered_outbound_shipment_ids()
         for ship in self.scheduler.outbound_shipments:
             if ship.state == "UNLOADING" and ship.shipment_id not in covered_out:
@@ -1622,11 +1612,6 @@ class LogisticsController:
                     self._enqueue_outbound_prep(ship)
                 elif ship.can_trigger("finish_processing"):
                     ship.transition("finish_processing", now_f, station="dock")
-
-    def on_close(self, now: float) -> None:
-        """Mark PVZ closed for overnight deferral of late arrivals."""
-        if not self.round_the_clock:
-            self.is_open = False
 
     def get_metrics(self, t_end: float | None = None) -> dict[str, Any]:
         """Collect dock-to-ready, dock-to-stock, storage stats, and order conservation summary."""
@@ -1679,7 +1664,7 @@ class LogisticsController:
 
 
 class LogisticsSimulation:
-    """Base Mode B logistics assembly (orders, shipments, storage, staff, and daily clock)."""
+    """Base Mode B logistics assembly (orders, shipments, storage, staff, and opening hours)."""
 
     def __init__(
         self,
@@ -1705,7 +1690,8 @@ class LogisticsSimulation:
             self.horizon_sec,
             max(0.0, float(config.general.warmup_days) * SECONDS_PER_DAY),
         )
-        self.round_the_clock: bool = bool(config.general.round_the_clock)
+        self._opening = _OpeningSchedule(config.staff, self.horizon_sec)
+        self.env.process(self._clock_proc())
 
         self.storage: Storage = Storage(
             env=env,
@@ -1718,7 +1704,6 @@ class LogisticsSimulation:
             env=env,
             staff_cfg=config.staff,
             trace_logger=self.trace_logger,
-            round_the_clock=self.round_the_clock,
             horizon_sec=self.horizon_sec,
         )
         self.scheduler: ShipmentScheduler = ShipmentScheduler(
@@ -1751,63 +1736,17 @@ class LogisticsSimulation:
             rep=self.rep,
             trace_logger=self.trace_logger,
             seed_initial_stock=seed_initial_stock,
-            is_open=self.round_the_clock,
+            opening=self._opening,
         )
 
         # Start OrderGenerator before ShipmentScheduler so orders at exact t == cutoff_time bind first.
         self.order_generator.start()
         self.scheduler.start_processes()
-        self.env.process(self._clock_proc())
 
     def _clock_proc(self) -> Generator[simpy.Event, Any, None]:
-        n_days = max(1, math.ceil(float(self.config.general.horizon_days)))
-        open_sec = float(self.config.general.open_sec)
-        close_sec = float(self.config.general.close_sec)
-        hard_close = self.config.general.close_policy == "hard_close"
-
-        for day_idx in range(n_days):
-            day_base = float(day_idx) * SECONDS_PER_DAY
-            open_t = day_base + open_sec
-            close_t = day_base + close_sec
-
-            if open_t >= self.horizon_sec:
-                break
-            now = float(self.env.now)
-            if open_t > now:
-                yield self.env.timeout(open_t - now)
-
-            open_now = float(self.env.now)
-            if not self.round_the_clock:
-                self.pool.open_now(open_now)
-                self.trace_logger.log(
-                    open_now,
-                    "signal",
-                    "CLOCK",
-                    "entrance",
-                    {"signal": "OPEN", "day": day_idx},
-                )
-            self.logistics.on_open(open_now)
-
-            if self.round_the_clock or close_t >= self.horizon_sec:
-                continue
-            if close_t > open_now:
-                yield self.env.timeout(close_t - open_now)
-
-            close_now = float(self.env.now)
-            self.logistics.on_close(close_now)
-            cancelled_tasks = self.pool.close_now(close_now, hard_close=hard_close)
-            self.trace_logger.log(
-                close_now,
-                "signal",
-                "CLOCK",
-                "entrance",
-                {
-                    "signal": "CLOSE",
-                    "day": day_idx,
-                    "close_policy": self.config.general.close_policy,
-                    "cancelled_count": len(cancelled_tasks),
-                },
-            )
+        yield from _run_facility_clock(
+            self.env, self._opening, self.pool, self.trace_logger, on_open=self.logistics.on_open
+        )
 
     def finalize(self) -> dict[str, Any]:
         """Return combined logistics, storage, and staff metrics at `env.now`."""
@@ -1850,8 +1789,8 @@ class ModeBSimulation:
             self.horizon_sec,
             max(0.0, float(config.general.warmup_days) * SECONDS_PER_DAY),
         )
-        self.round_the_clock: bool = bool(config.general.round_the_clock)
-        self.is_open: bool = self.round_the_clock
+        self._opening = _OpeningSchedule(config.staff, self.horizon_sec)
+        self.env.process(self._clock_proc())
 
         # Precompile operation and patience samplers
         ops = config.operations
@@ -1869,10 +1808,6 @@ class ModeBSimulation:
 
         self.stats: StatsCollector = StatsCollector(t_start=0.0, warmup_end=self.warmup_end)
 
-        # Overtime tracking per operational day
-        self._current_close_t: float | None = None
-        self._current_day_max_work_end: float = 0.0
-
         # Active customer state tracking
         self._cust_seq: int = 0
         self._session2_seq: int = 0
@@ -1880,9 +1815,7 @@ class ModeBSimulation:
         self._active_watchers: dict[str, simpy.Event] = {}
         self._customer_reserved_units: dict[str, list[StorageItem]] = {}
         self._customer_fitted: set[str] = set()
-        self._waiting_delivery_customers: dict[str, Customer] = {}
         self._delivery_close_event: simpy.Event = env.event()
-        self._hard_close_fitting_event: simpy.Event = env.event()
 
         self.storage: Storage = Storage(
             env=env,
@@ -1895,11 +1828,10 @@ class ModeBSimulation:
             env=env,
             staff_cfg=config.staff,
             trace_logger=self.trace_logger,
-            round_the_clock=self.round_the_clock,
             horizon_sec=self.horizon_sec,
             on_task_wait=self._on_task_wait,
             on_task_enq=self._on_task_enq,
-            on_staff_state=self._on_staff_state_change,
+            on_staff_state=self.stats.record_staff_state,
             on_staff_bind=self.stats.record_staff_bind,
         )
         self.fitting_rooms: simpy.Resource | None = (
@@ -1939,17 +1871,14 @@ class ModeBSimulation:
             rep=self.rep,
             trace_logger=self.trace_logger,
             seed_initial_stock=seed_initial_stock,
-            is_open=self.round_the_clock,
+            opening=self._opening,
             on_stock_change=self._on_stock_change,
             on_units_expired=self._on_units_expired,
         )
 
         self._return_schedule: list[float] = self._build_return_visit_schedule()
 
-        # Start Clock first so OPEN runs before t == open_sec arrivals,
-        # and OrderGenerator before ShipmentScheduler for exact t == cutoff_time.
-        if not self.round_the_clock:
-            self.env.process(self._clock_proc())
+        # Start OrderGenerator before ShipmentScheduler for exact t == cutoff_time.
         self.order_generator.start()
         self.scheduler.start_processes()
         self._schedule_initial_stock_visits()
@@ -1957,7 +1886,7 @@ class ModeBSimulation:
             self.env.process(self._return_arrival_proc())
 
     # ------------------------------------------------------------------
-    # Event hooks & overtime accounting
+    # Event hooks
     # ------------------------------------------------------------------
 
     def _on_task_enq(self, task: Task, now: float) -> None:
@@ -1965,19 +1894,6 @@ class ModeBSimulation:
 
     def _on_task_wait(self, task: Task, wait_sec: float) -> None:
         self.stats.record_queue_deq(float(self.env.now), task.task_id)
-
-    def _on_staff_state_change(self, now: float, emp_id: str, new_state: str) -> None:
-        prev_rec = self.stats._staff_state.get(emp_id)
-        prev_state = prev_rec[1] if prev_rec is not None else None
-        self.stats.record_staff_state(now, emp_id, new_state)
-        if (
-            self._current_close_t is not None
-            and not self.is_open
-            and self.config.general.close_policy == "serve_queued"
-            and prev_state in BUSY_EMPLOYEE_STATES
-            and now > self._current_day_max_work_end
-        ):
-            self._current_day_max_work_end = now
 
     def _on_stock_change(self, now: float) -> None:
         is_ovf = (
@@ -1996,135 +1912,39 @@ class ModeBSimulation:
                 arrived_at=u.arrived_at,
             )
 
-    def _flush_day_overtime(self) -> None:
-        if (
-            self._current_close_t is not None
-            and self.config.general.close_policy == "serve_queued"
-            and self._current_day_max_work_end > self._current_close_t
-        ):
-            self.stats.record_overtime(
-                self._current_day_max_work_end, self._current_close_t
-            )
-        self._current_close_t = None
-        self._current_day_max_work_end = 0.0
-
     # ------------------------------------------------------------------
     # Clock (OPEN / CLOSE)
     # ------------------------------------------------------------------
 
     def _clock_proc(self) -> Generator[simpy.Event, Any, None]:
-        n_days = max(1, math.ceil(float(self.config.general.horizon_days)))
-        open_sec = float(self.config.general.open_sec)
-        close_sec = float(self.config.general.close_sec)
-        hard_close = self.config.general.close_policy == "hard_close"
+        yield from _run_facility_clock(
+            self.env,
+            self._opening,
+            self.pool,
+            self.trace_logger,
+            stats=self.stats,
+            on_open=self.logistics.on_open,
+            on_close=self._close_delivery_waiting_room,
+        )
 
-        for day_idx in range(n_days):
-            day_base = float(day_idx) * SECONDS_PER_DAY
-            open_t = day_base + open_sec
-            close_t = day_base + close_sec
-
-            if open_t >= self.horizon_sec:
-                break
-            now = float(self.env.now)
-            if open_t > now:
-                yield self.env.timeout(open_t - now)
-
-            self._flush_day_overtime()
-
-            open_now = float(self.env.now)
-            self.is_open = True
-            self.pool.open_now(open_now)
-            self.trace_logger.log(
-                open_now,
-                "signal",
-                "CLOCK",
-                "entrance",
-                {"signal": "OPEN", "day": day_idx},
-            )
-            self.logistics.on_open(open_now)
-
-            if close_t >= self.horizon_sec:
-                break
-            if close_t > open_now:
-                yield self.env.timeout(close_t - open_now)
-
-            close_now = float(self.env.now)
-            self.is_open = False
-            self._current_close_t = close_now
-            self._current_day_max_work_end = close_now
-            self.logistics.on_close(close_now)
-
-            # Clear WAITING_DELIVERY unconditionally at CLOSE (orders stay in Storage)
-            deliv_ev = self._delivery_close_event
-            self._delivery_close_event = self.env.event()
-            if not deliv_ev.triggered:
-                deliv_ev.succeed()
-
-            if hard_close:
-                fit_ev = self._hard_close_fitting_event
-                self._hard_close_fitting_event = self.env.event()
-                if not fit_ev.triggered:
-                    fit_ev.succeed()
-
-            cancelled_tasks = self.pool.close_now(close_now, hard_close=hard_close)
-            self.trace_logger.log(
-                close_now,
-                "signal",
-                "CLOCK",
-                "entrance",
-                {
-                    "signal": "CLOSE",
-                    "day": day_idx,
-                    "close_policy": self.config.general.close_policy,
-                    "cancelled_count": len(cancelled_tasks),
-                },
-            )
-
-            for task in cancelled_tasks:
-                cust = task.entity
-                watcher_ev = self._active_watchers.pop(task.task_id, None)
-                if watcher_ev is not None and not watcher_ev.triggered:
-                    watcher_ev.succeed()
-                if isinstance(cust, Customer) and cust.can_trigger("hard_close"):
-                    self._release_customer_reservations(cust, close_now)
-                    cust.transition("hard_close", close_now, station="queue")
-                    cust.t_exit = close_now
-                    self.stats.record_left_at_close(close_now, cust.entity_id)
-                    self.trace_logger.log(
-                        close_now,
-                        "end",
-                        cust.entity_id,
-                        "queue",
-                        {"outcome": "LEFT_AT_CLOSE"},
-                    )
+    def _close_delivery_waiting_room(self) -> None:
+        # Only delivery waiters leave at CLOSE; their orders stay in storage.
+        self._delivery_close_event.succeed()
+        self._delivery_close_event = self.env.event()
 
     # ------------------------------------------------------------------
     # Visit schedule generation (initial stock, order-driven, returns)
     # ------------------------------------------------------------------
 
-    def _day_open_close(self, day_idx: int) -> tuple[float, float]:
-        day_base = float(day_idx) * SECONDS_PER_DAY
-        if self.round_the_clock:
-            return day_base, day_base + SECONDS_PER_DAY
-        return (
-            day_base + float(self.config.general.open_sec),
-            day_base + float(self.config.general.close_sec),
-        )
-
-    def _current_day_close_t(self, now: float) -> float:
-        if self.round_the_clock:
-            return math.inf
-        day_idx = int(now // SECONDS_PER_DAY)
-        return float(day_idx) * SECONDS_PER_DAY + float(self.config.general.close_sec)
-
-    def _is_within_open_hours(self, now: float) -> bool:
-        if self.round_the_clock:
-            return True
-        if self.is_open:
-            return True
-        day_idx = int(now // SECONDS_PER_DAY)
-        tod = now - float(day_idx) * SECONDS_PER_DAY
-        return float(self.config.general.open_sec) <= tod < float(self.config.general.close_sec)
+    def _sample_day_visit(
+        self, day: int, windows: Sequence[tuple[float, float]], u_tod: float
+    ) -> float:
+        arr_cfg = self.config.arrivals
+        tod = _sample_tod_from_profile_u(arr_cfg.breaks_sec, arr_cfg.rates_visit_per_sec, windows, u_tod)
+        day_base = day * SECONDS_PER_DAY
+        # Adding the day offset can round back up to an excluded closing instant.
+        end = next(hi for lo, hi in windows if lo <= tod < hi)
+        return min(day_base + tod, math.nextafter(day_base + end, -math.inf))
 
     def _compute_post_ready_visit_time(
         self,
@@ -2132,134 +1952,71 @@ class ModeBSimulation:
         lag_days: int,
         u_tod: float,
     ) -> float:
-        arr_cfg = self.config.arrivals
-        base_day = int(base_t // SECONDS_PER_DAY)
-        base_tod = base_t - float(base_day) * SECONDS_PER_DAY
+        base_day, base_tod = divmod(base_t, SECONDS_PER_DAY)
         lag = max(0, int(lag_days))
+        target = self._opening.first_open_day(int(base_day) + lag, base_tod if lag == 0 else 0.0)
+        if target is None:
+            return math.inf
+        day, windows = target
+        return self._sample_day_visit(day, windows, u_tod)
 
-        if self.round_the_clock:
-            if lag == 0:
-                target_day = base_day
-                low_tod = base_tod
-            else:
-                target_day = base_day + lag
-                low_tod = 0.0
-            high_tod = SECONDS_PER_DAY
-        else:
-            open_sec = float(self.config.general.open_sec)
-            close_sec = float(self.config.general.close_sec)
-            if lag == 0:
-                if base_tod >= close_sec:
-                    target_day = base_day + 1
-                    low_tod = open_sec
-                else:
-                    target_day = base_day
-                    low_tod = max(base_tod, open_sec)
-            else:
-                target_day = base_day + lag
-                low_tod = open_sec
-            high_tod = close_sec
+    def _compute_early_visit_time(
+        self, scheduled_arrival: float, created_at: float, u_tod: float
+    ) -> float:
+        day = int(max(scheduled_arrival, created_at) // SECONDS_PER_DAY)
+        base = day * SECONDS_PER_DAY
+        lo = created_at - base
+        windows = self._opening.day_windows(day, lo, scheduled_arrival + 1800.0 - base)
+        if not windows:
+            # Keep the narrow early-visit window, starting at the next possible admission.
+            target = self._opening.first_open_day(day, lo)
+            if target is None:
+                return math.inf
+            day, candidates = target
+            start, end = candidates[0]
+            windows = [(start, min(end, start + 1800.0))]
 
-        tod = _sample_tod_from_profile_u(
-            arr_cfg.breaks_sec,
-            arr_cfg.rates_visit_per_sec,
-            low_tod,
-            high_tod,
-            u_tod,
-        )
-        return float(target_day) * SECONDS_PER_DAY + tod
+        return self._sample_day_visit(day, windows, u_tod)
 
     def _build_return_visit_schedule(self) -> list[float]:
         if self._explicit_return_times is not None:
             times = sorted(float(t) for t in self._explicit_return_times)
             return [t for t in times if 0.0 <= t < self.horizon_sec]
 
-        arr_cfg = self.config.arrivals
-        share = float(arr_cfg.return_only_share)
+        share = float(self.config.arrivals.return_only_share)
         if share <= 0.0:
             return []
-
-        n_days = max(1, math.ceil(float(self.config.general.horizon_days)))
-        n_weekdays = len(arr_cfg.weekday_mults)
-        chunks: list[np.ndarray] = []
-
-        for day_idx in range(n_days):
-            rng_ret = make_rng(self.seed, self.rep, "return_visits", day_idx)
-            rng_cox = (
-                make_rng(self.seed, self.rep, "cox", day_idx)
-                if arr_cfg.cox_cv > 0.0
-                else None
-            )
-            wd_idx = (day_idx % n_weekdays) if n_weekdays > 0 else 0
-            rates, _ = daily_rates(
-                arr_cfg,
-                day_idx,
-                kind="visit",
-                rng_cox=rng_cox,
-                weekday_index=wd_idx,
-            )
-            ret_rates = rates * share
-            local_times = nhpp_by_inversion(arr_cfg.breaks_sec, ret_rates, rng_ret)
-            if local_times.size == 0:
-                continue
-            day_times = local_times + float(day_idx) * SECONDS_PER_DAY
-            if not self.round_the_clock:
-                open_t = float(day_idx) * SECONDS_PER_DAY + float(self.config.general.open_sec)
-                close_t = float(day_idx) * SECONDS_PER_DAY + float(self.config.general.close_sec)
-                day_times = day_times[(day_times >= open_t) & (day_times < close_t)]
-            if day_times.size > 0:
-                chunks.append(day_times)
-
-        if not chunks:
-            return []
-        merged = np.concatenate(chunks)
-        merged = merged[(merged >= 0.0) & (merged < self.horizon_sec)]
-        merged.sort()
-        return [float(t) for t in merged]
+        return _sample_nhpp_visits(
+            self.config, self._opening, self.seed, self.rep, "return_visits", share
+        )
 
     def _schedule_initial_stock_visits(self) -> None:
-        arr_cfg = self.config.arrivals
         t_store = float(self.config.logistics.T_store_sec)
-        open_sec = 0.0 if self.round_the_clock else float(self.config.general.open_sec)
-        close_sec = SECONDS_PER_DAY if self.round_the_clock else float(self.config.general.close_sec)
+        pmf = self.config.arrivals.visit_lag_days_pmf
+        if t_store > 0.0:
+            valid_pmf = {}
+            for lag, weight in pmf.items():
+                target = self._opening.first_open_day(lag)
+                if target is not None:
+                    day, windows = target
+                    if day * SECONDS_PER_DAY + windows[0][0] < t_store:
+                        valid_pmf[lag] = weight
+            pmf = valid_pmf or {0: 1.0}
 
         for idx, order in enumerate(self.logistics.initial_orders):
             rng_init = make_rng(self.seed, self.rep, "init_visit", idx)
-            pmf = arr_cfg.visit_lag_days_pmf
-            if t_store > 0.0:
-                valid_pmf = {
-                    k: v
-                    for k, v in pmf.items()
-                    if float(k) * SECONDS_PER_DAY + open_sec < t_store
-                }
-                if not valid_pmf:
-                    valid_pmf = {0: 1.0}
-            else:
-                valid_pmf = pmf
-            lag_days = max(0, _sample_discrete_pmf(valid_pmf, rng_init))
+            lag_days = max(0, _sample_discrete_pmf(pmf, rng_init))
             u_tod = float(rng_init.random())
-            tod = _sample_tod_from_profile_u(
-                arr_cfg.breaks_sec,
-                arr_cfg.rates_visit_per_sec,
-                open_sec,
-                close_sec,
-                u_tod,
-            )
-            visit_t = float(lag_days) * SECONDS_PER_DAY + tod
+            target = self._opening.first_open_day(lag_days)
+            if target is None:
+                continue
+            day, windows = target
+            visit_t = self._sample_day_visit(day, windows, u_tod)
             if t_store > 0.0 and visit_t >= t_store:
-                max_day = max(0, int((t_store - 1e-6) // SECONDS_PER_DAY))
-                day_open = float(max_day) * SECONDS_PER_DAY + open_sec
-                day_hi = min(float(max_day) * SECONDS_PER_DAY + close_sec, t_store)
-                if day_hi > day_open:
-                    visit_t = float(max_day) * SECONDS_PER_DAY + _sample_tod_from_profile_u(
-                        arr_cfg.breaks_sec,
-                        arr_cfg.rates_visit_per_sec,
-                        open_sec,
-                        day_hi - float(max_day) * SECONDS_PER_DAY,
-                        u_tod,
-                    )
-                else:
-                    visit_t = max(0.0, math.nextafter(t_store, 0.0))
+                windows = self._opening.day_windows(day, hi=t_store - day * SECONDS_PER_DAY)
+                if not windows:
+                    continue
+                visit_t = self._sample_day_visit(day, windows, u_tod)
 
             if 0.0 <= visit_t < self.horizon_sec:
                 self.env.process(
@@ -2282,29 +2039,7 @@ class ModeBSimulation:
             return
 
         if u_early < float(arr_cfg.p_early_visit):
-            sched_arr = float(assigned_shipment.scheduled_arrival)
-            day_d = int(sched_arr // SECONDS_PER_DAY)
-            day_open, day_close = self._day_open_close(day_d)
-            w_lo = max(created_at, day_open)
-            w_hi = min(day_close, sched_arr + 1800.0)
-            if w_hi <= w_lo:
-                if created_at < day_close and day_open < day_close:
-                    w_lo = max(created_at, day_open)
-                    w_hi = min(day_close, w_lo + 1800.0)
-                else:
-                    next_open, next_close = self._day_open_close(day_d + 1)
-                    w_lo = next_open
-                    w_hi = min(next_close, next_open + 1800.0)
-                    day_d = day_d + 1
-            day_base = float(day_d) * SECONDS_PER_DAY
-            early_tod = _sample_tod_from_profile_u(
-                arr_cfg.breaks_sec,
-                arr_cfg.rates_visit_per_sec,
-                w_lo - day_base,
-                w_hi - day_base,
-                u_tod,
-            )
-            early_t = day_base + early_tod
+            early_t = self._compute_early_visit_time(assigned_shipment.scheduled_arrival, created_at, u_tod)
             if early_t < self.horizon_sec:
                 self.env.process(
                     self._delayed_customer_arrival(early_t, visit_type="pickup", order=order, is_retry=False)
@@ -2329,24 +2064,18 @@ class ModeBSimulation:
             return
 
         if not ready_ev.triggered:
-            now = float(self.env.now)
-            deadline_dt = max(0.0, planned_visit_t - now)
-            res = yield self.env.any_of([ready_ev, self.env.timeout(deadline_dt)])
-            if ready_ev in res:
-                visit_t = self._compute_post_ready_visit_time(float(self.env.now), lag_days, u_tod)
+            if planned_visit_t >= self.horizon_sec:
+                yield ready_ev
             else:
-                visit_t = planned_visit_t
-        else:
-            visit_t = self._compute_post_ready_visit_time(float(self.env.now), lag_days, u_tod)
+                deadline_dt = max(0.0, planned_visit_t - self.env.now)
+                yield self.env.any_of([ready_ev, self.env.timeout(deadline_dt)])
 
-        if visit_t >= self.horizon_sec:
-            return
-        now = float(self.env.now)
-        if visit_t > now:
-            yield self.env.timeout(visit_t - now)
-        if not self.round_the_clock and not self.is_open:
-            yield self.env.timeout(0.0)
-        self._handle_customer_arrival(visit_type="pickup", order=order, is_retry=False)
+        visit_t = (
+            self._compute_post_ready_visit_time(float(self.env.now), lag_days, u_tod)
+            if ready_ev.triggered
+            else planned_visit_t
+        )
+        yield from self._delayed_customer_arrival(visit_t, visit_type="pickup", order=order, is_retry=False)
 
     def _delayed_customer_arrival(
         self,
@@ -2356,21 +2085,16 @@ class ModeBSimulation:
         order: Order | None,
         is_retry: bool,
     ) -> Generator[simpy.Event, Any, None]:
+        if self._opening.window_at(visit_t) is None:
+            return
         now = float(self.env.now)
         if visit_t > now:
             yield self.env.timeout(visit_t - now)
-        if not self.round_the_clock and not self.is_open:
-            yield self.env.timeout(0.0)
         self._handle_customer_arrival(visit_type=visit_type, order=order, is_retry=is_retry)
 
     def _return_arrival_proc(self) -> Generator[simpy.Event, Any, None]:
         for t_arr in self._return_schedule:
-            now = float(self.env.now)
-            if t_arr > now:
-                yield self.env.timeout(t_arr - now)
-            if not self.round_the_clock and not self.is_open:
-                yield self.env.timeout(0.0)
-            self._handle_customer_arrival(visit_type="return_only", order=None, is_retry=False)
+            yield from self._delayed_customer_arrival(t_arr, visit_type="return_only", order=None, is_retry=False)
 
     # ------------------------------------------------------------------
     # Customer creation, CRN sampling, and arrival handling
@@ -2439,9 +2163,7 @@ class ModeBSimulation:
         is_retry: bool,
     ) -> None:
         now = float(self.env.now)
-        if now >= self.horizon_sec:
-            return
-        if not self.round_the_clock and not self.is_open:
+        if self._opening.window_at(now) is None:
             return
         if self.pool.is_zero_cap_break_active(now):
             return
@@ -2558,7 +2280,7 @@ class ModeBSimulation:
                 changed = True
                 if isinstance(u, Parcel) and u.state == "ACCEPTED":
                     accepted_released.append(u)
-        if accepted_released and (self.round_the_clock or self.is_open):
+        if accepted_released and self._opening.window_at(now) is not None:
             self.logistics._schedule_shelving(accepted_released, shipment=None, now=now)
         if changed:
             self._on_stock_change(now)
@@ -2643,14 +2365,14 @@ class ModeBSimulation:
     def _should_wait_for_delivery(self, pending_units: list[StorageItem], now: float) -> bool:
         if not pending_units:
             return False
-        if not self.round_the_clock and not self.is_open:
+        close_t = self._opening.close_after(now)
+        if close_t is None:
             return False
         if self.config.customer.wait_policy == "uninformed":
             return True
         eta = self._estimate_units_eta(pending_units, now)
         if not math.isfinite(eta):
             return False
-        close_t = self._current_day_close_t(now)
         return (eta - now) <= float(self.config.customer.eta_max_wait_sec) and eta < close_t
 
     # ------------------------------------------------------------------
@@ -2812,13 +2534,7 @@ class ModeBSimulation:
         u_tod = float(rng_ret.random())
         lag = 0 if u_lag < 0.7 else 1
         retry_t = self._compute_post_ready_visit_time(ready_t, lag, u_tod)
-        if retry_t >= self.horizon_sec:
-            return
-        if retry_t > ready_t:
-            yield self.env.timeout(retry_t - ready_t)
-        if not self.round_the_clock and not self.is_open:
-            yield self.env.timeout(0.0)
-        self._handle_customer_arrival(visit_type="pickup", order=order, is_retry=True)
+        yield from self._delayed_customer_arrival(retry_t, visit_type="pickup", order=order, is_retry=True)
 
     def _handle_post_handout_pending(
         self,
@@ -2955,9 +2671,7 @@ class ModeBSimulation:
                 return
 
             if customer.wants_fitting and customer.entity_id not in self._customer_fitted:
-                self.env.process(
-                    self._fitting_proc(customer, order, pending_units=pending_units)
-                )
+                self._start_fitting(customer, order, pending_units)
                 return
 
             self._finalize_reserved_units(customer, now)
@@ -2989,7 +2703,6 @@ class ModeBSimulation:
     ) -> Generator[simpy.Event, Any, None]:
         now = float(self.env.now)
         customer.t_wait_start = now
-        self._waiting_delivery_customers[customer.entity_id] = customer
 
         ready_evs = [
             u.ready_event
@@ -3009,11 +2722,10 @@ class ModeBSimulation:
             wait_events.append(patience_ev)
 
         res = yield self.env.any_of(wait_events)
-        self._waiting_delivery_customers.pop(customer.entity_id, None)
         end_t = float(self.env.now)
         customer.t_wait_end = end_t
 
-        if close_ev in res or close_ev.triggered or (not self.round_the_clock and not self.is_open):
+        if close_ev.triggered or self._opening.window_at(end_t) is None:
             if customer.can_trigger("close"):
                 customer.transition("close", end_t, station="waiting_room")
             customer.t_exit = end_t
@@ -3108,9 +2820,7 @@ class ModeBSimulation:
                 return
 
             if customer.wants_fitting and customer.entity_id not in self._customer_fitted:
-                self.env.process(
-                    self._fitting_proc(customer, order, pending_units=[])
-                )
+                self._start_fitting(customer, order, [])
                 return
 
             self._finalize_reserved_units(customer, now)
@@ -3139,6 +2849,13 @@ class ModeBSimulation:
             on_done=_on_done,
         )
 
+    def _start_fitting(
+        self, customer: Customer, order: Order, pending_units: list[StorageItem]
+    ) -> None:
+        # Register the hold before the counter agent decides whether its shift is done.
+        self.pool.acquire_external_hold()
+        self.env.process(self._fitting_proc(customer, order, pending_units=pending_units))
+
     def _fitting_proc(
         self,
         customer: Customer,
@@ -3154,74 +2871,33 @@ class ModeBSimulation:
         if customer.can_trigger("start_fitting"):
             customer.transition("start_fitting", enter_t, station="fitting")
 
-        self.pool.acquire_external_hold()
-        request = self.fitting_rooms.request()
-        acquired = False
-        close_fit_ev = self._hard_close_fitting_event
         try:
-            res_req = yield self.env.any_of([request, close_fit_ev])
-            if close_fit_ev in res_req or close_fit_ev.triggered:
-                if request.triggered:
-                    self.fitting_rooms.release(request)
-                else:
-                    request.cancel()
-                now_c = float(self.env.now)
-                self._release_customer_reservations(customer, now_c)
-                if customer.can_trigger("hard_close"):
-                    customer.transition("hard_close", now_c, station="fitting")
-                customer.t_exit = now_c
-                self.stats.record_left_at_close(now_c, customer.entity_id)
-                self.trace_logger.log(
-                    now_c,
-                    "end",
-                    customer.entity_id,
-                    "fitting",
-                    {"outcome": "LEFT_AT_CLOSE"},
-                )
-                return
+            with self.fitting_rooms.request() as request:
+                yield request
+                fit_dur = float(customer.service_durations["fitting"])
+                if self.config.staff.lock_staff_on_fitting and fit_dur > 0.0:
+                    lock_task = Task(
+                        task_id=f"FITLOCK:{customer.customer_id}:{self._session2_seq + 1}",
+                        kind="session_1",
+                        base_prio=int(self.config.staff.class_priorities.get(0, 0)),
+                        priority_class=0,
+                        steps=[Step("FITTING_LOCK", fit_dur)],
+                        entity=None,
+                    )
+                    self.pool.enqueue(lock_task)
 
-            acquired = True
-            fit_dur = float(customer.service_durations["fitting"])
-            if self.config.staff.lock_staff_on_fitting and fit_dur > 0.0:
-                lock_task = Task(
-                    task_id=f"FITLOCK:{customer.customer_id}:{self._session2_seq + 1}",
-                    kind="session_1",
-                    base_prio=int(self.config.staff.class_priorities.get(0, 0)),
-                    priority_class=0,
-                    steps=[Step("FITTING_LOCK", fit_dur)],
-                    entity=None,
-                )
-                self.pool.enqueue(lock_task)
-
-            res_fit = yield self.env.any_of([self.env.timeout(fit_dur), close_fit_ev])
-            end = float(self.env.now)
-            if close_fit_ev in res_fit or close_fit_ev.triggered:
-                self._release_customer_reservations(customer, end)
-                if customer.can_trigger("hard_close"):
-                    customer.transition("hard_close", end, station="fitting")
-                customer.t_exit = end
-                self.stats.record_left_at_close(end, customer.entity_id)
-                self.trace_logger.log(
-                    end,
-                    "end",
-                    customer.entity_id,
-                    "fitting",
-                    {"outcome": "LEFT_AT_CLOSE"},
-                )
-                return
-
-            if customer.can_trigger("finish_fitting"):
-                customer.transition("finish_fitting", end, station="fitting")
-            customer.t_enq_2 = end
-            task = self._build_fitting_session_2_task(customer, order, pending_units)
-            self.pool.enqueue(task)
-            if math.isfinite(customer.patience_queue):
-                self.env.process(
-                    self._renege_watcher(customer, task, float(customer.patience_queue))
-                )
+                yield self.env.timeout(fit_dur)
+                end = float(self.env.now)
+                if customer.can_trigger("finish_fitting"):
+                    customer.transition("finish_fitting", end, station="fitting")
+                customer.t_enq_2 = end
+                task = self._build_fitting_session_2_task(customer, order, pending_units)
+                self.pool.enqueue(task)
+                if math.isfinite(customer.patience_queue):
+                    self.env.process(
+                        self._renege_watcher(customer, task, float(customer.patience_queue))
+                    )
         finally:
-            if acquired:
-                self.fitting_rooms.release(request)
             self.pool.release_external_hold()
 
     def _build_fitting_session_2_task(
@@ -3281,7 +2957,7 @@ class ModeBSimulation:
     def finalize(self) -> RunResult:
         """Finalize Mode B KPIs, staff utilization, storage metrics, and invariants."""
         t_end = float(self.env.now)
-        self._flush_day_overtime()
+        _record_overtime(self.stats, self.pool, t_end)
         return self.stats.finalize(
             t_end=t_end,
             seed=self.seed,

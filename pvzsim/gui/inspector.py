@@ -15,6 +15,7 @@ from pvzsim.gui.widgets import (
     RateCurveEditor,
     ShiftGantt,
 )
+from pvzsim.gui.widgets._layout import wrap_label
 from pvzsim.model.config import (
     ArrivalsConfig,
     CustomerConfig,
@@ -169,12 +170,19 @@ def _parse_int_pmf(raw: Any) -> dict[int, float]:
 class _ScrollableFrame(ttk.Frame):
     """Vertically scrollable container frame for parameter forms."""
 
-    def __init__(self, master: tk.Misc) -> None:
-        super().__init__(master)
+    def __init__(self, master: tk.Misc, *, padding: int = 0) -> None:
+        super().__init__(master, padding=padding)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
 
-        self._canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        self._canvas = tk.Canvas(
+            self,
+            width=540,
+            height=330,
+            background=ttk.Style(self).lookup("TFrame", "background"),
+            highlightthickness=0,
+            borderwidth=0,
+        )
         self._vbar = ttk.Scrollbar(self, orient="vertical", command=self._canvas.yview)
         self._canvas.configure(yscrollcommand=self._vbar.set)
 
@@ -186,12 +194,60 @@ class _ScrollableFrame(ttk.Frame):
 
         self.inner.bind("<Configure>", self._on_inner_configure)
         self._canvas.bind("<Configure>", self._on_canvas_configure)
+        self._windowing_system = self.tk.call("tk", "windowingsystem")
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind(sequence, self._on_wheel)
+        self.bind("<FocusIn>", self._reveal_focus)
+
+    def bind_children(self) -> None:
+        """Route events within this page before the widget class bindings."""
+        tag = str(self)
+        children = self.winfo_children()
+        while children:
+            widget = children.pop()
+            widget_tag, *other_tags = widget.bindtags()
+            widget.bindtags((widget_tag, tag, *other_tags))
+            children.extend(widget.winfo_children())
 
     def _on_inner_configure(self, _event: tk.Event[Any] | None = None) -> None:
-        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        self._canvas.configure(scrollregion=self._canvas.bbox(self._window_id))
 
     def _on_canvas_configure(self, event: tk.Event[Any]) -> None:
         self._canvas.itemconfigure(self._window_id, width=max(1, event.width))
+
+    def _on_wheel(self, event: tk.Event[Any]) -> str | None:
+        if event.num in (4, 5):
+            units = -1 if event.num == 4 else 1
+        elif event.delta:
+            steps = abs(event.delta) if self._windowing_system == "aqua" else abs(event.delta) // 120
+            units = max(1, steps) * (-1 if event.delta > 0 else 1)
+        else:
+            return None
+
+        if isinstance(event.widget, (tk.Text, ttk.Treeview)):
+            top, bottom = event.widget.yview()
+            if (units < 0 and top > 0.0) or (units > 0 and bottom < 1.0):
+                return None
+
+        if self._canvas.yview() == (0.0, 1.0):
+            return None
+        self._canvas.yview_scroll(units, "units")
+        return "break"
+
+    def _reveal_focus(self, event: tk.Event[Any]) -> None:
+        widget = event.widget
+        if widget in (self, self._canvas, self._vbar):
+            return
+        bounds = self._canvas.bbox(self._window_id)
+        height = self._canvas.winfo_height()
+        if bounds is None or bounds[3] <= height:
+            return
+        top = widget.winfo_rooty() - self._canvas.winfo_rooty()
+        bottom = top + widget.winfo_height()
+        if top >= 0 and bottom <= height:
+            return
+        offset = top if top < 0 or widget.winfo_height() > height else bottom - height
+        self._canvas.yview_moveto((self._canvas.canvasy(0) + offset) / bounds[3])
 
 
 class FlightTableEditor(ttk.Frame):
@@ -237,14 +293,16 @@ class FlightTableEditor(ttk.Frame):
         self._cut_var = tk.StringVar(value="12.0")
         self._out_var = tk.BooleanVar(value=False)
 
-        ttk.Label(form, text="ID:").grid(row=0, column=0, padx=(0, 4), sticky="w")
-        ttk.Entry(form, textvariable=self._id_var, width=8).grid(row=0, column=1, padx=(0, 8))
-        ttk.Label(form, text="Прибытие (ч):").grid(row=0, column=2, padx=(0, 4), sticky="w")
-        ttk.Entry(form, textvariable=self._arr_var, width=8).grid(row=0, column=3, padx=(0, 8))
-        ttk.Label(form, text="Cut-off (ч):").grid(row=0, column=4, padx=(0, 4), sticky="w")
-        ttk.Entry(form, textvariable=self._cut_var, width=8).grid(row=0, column=5, padx=(0, 8))
+        for col, (label, var) in enumerate(
+            (("ID:", self._id_var), ("Прибытие (ч):", self._arr_var), ("Cut-off (ч):", self._cut_var))
+        ):
+            form.columnconfigure(col, weight=1)
+            ttk.Label(form, text=label).grid(row=0, column=col, sticky="w")
+            ttk.Entry(form, textvariable=var, width=8).grid(
+                row=1, column=col, padx=(0, 8), sticky="ew"
+            )
         ttk.Checkbutton(form, text="Обратный", variable=self._out_var).grid(
-            row=0, column=6, padx=(0, 8)
+            row=1, column=3, sticky="w"
         )
 
         btns = ttk.Frame(self, padding=(0, 6, 0, 0))
@@ -256,9 +314,9 @@ class FlightTableEditor(ttk.Frame):
         self.delete_btn = ttk.Button(btns, text="Удалить выбранный", command=self._handle_delete)
         self.delete_btn.pack(side="left")
 
-        ttk.Label(self, textvariable=self._error_var, foreground="#b91c1c").grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
-        )
+        error = ttk.Label(self, textvariable=self._error_var, foreground="#b91c1c", wraplength=360)
+        error.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        wrap_label(error)
 
         self._refresh_tree()
 
@@ -409,9 +467,11 @@ class _AutoFormSection(ttk.Frame):
             kind = self._infer_kind(dc_field, meta)
             row = self._add_field_row(row, field_name=dc_field.name, meta=meta, kind=kind)
 
-        ttk.Label(self, textvariable=self._status_var, foreground="#b91c1c").grid(
-            row=row, column=0, columnspan=4, sticky="w", pady=(6, 0)
+        status = ttk.Label(
+            self, textvariable=self._status_var, foreground="#b91c1c", wraplength=360
         )
+        status.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        wrap_label(status)
 
     @staticmethod
     def _infer_kind(dc_field: Field[Any], meta: Mapping[str, Any]) -> str:
@@ -459,12 +519,12 @@ class _AutoFormSection(ttk.Frame):
         elif kind == "enum":
             var = tk.StringVar(value="")
             choices = [str(c) for c in (meta.get("choices") or ())]
-            widget = ttk.Combobox(self, textvariable=var, values=choices, state="readonly", width=24)
+            widget = ttk.Combobox(self, textvariable=var, values=choices, state="readonly", width=16)
             widget.grid(row=row, column=1, sticky="ew", pady=3)
             widget.bind("<<ComboboxSelected>>", lambda _e, fn=field_name: self._commit_field(fn))
         else:
             var = tk.StringVar(value="")
-            widget = ttk.Entry(self, textvariable=var, width=28)
+            widget = ttk.Entry(self, textvariable=var, width=16)
             widget.grid(row=row, column=1, sticky="ew", pady=3)
             widget.bind("<Return>", lambda _e, fn=field_name: self._commit_field(fn))
             widget.bind("<FocusOut>", lambda _e, fn=field_name: self._commit_field(fn))
@@ -491,15 +551,15 @@ class _AutoFormSection(ttk.Frame):
             hint_parts.append(f"[{lo} .. {hi}]")
         hint_text = " ".join(hint_parts)
         ttk.Label(self, text=hint_text, foreground="#475569").grid(
-            row=row, column=2, sticky="w", padx=(8, 8), pady=3
+            row=row, column=2, sticky="w", padx=(8, 0), pady=3
         )
 
         desc = str(meta.get("description", ""))
         if desc:
-            short_desc = desc if len(desc) <= 68 else desc[:65] + "..."
-            ttk.Label(self, text=short_desc, foreground="#64748b").grid(
-                row=row, column=3, sticky="w", pady=3
-            )
+            row += 1
+            note = ttk.Label(self, text=desc, foreground="#64748b", wraplength=360)
+            note.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+            wrap_label(note)
 
         return row + 1
 
@@ -621,6 +681,7 @@ class ConfigInspector(ttk.Frame):
         self.section_frames: dict[str, ttk.Frame] = {}
         self.auto_forms: dict[str, _AutoFormSection] = {}
         self.dist_editors: dict[str, DistributionEditor] = {}
+        self._scroll_views: list[_ScrollableFrame] = []
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
@@ -645,8 +706,6 @@ class ConfigInspector(ttk.Frame):
 
         self._container = ttk.Frame(self)
         self._container.grid(row=1, column=0, sticky="nsew")
-        self._container.columnconfigure(0, weight=1)
-        self._container.rowconfigure(0, weight=1)
 
         self._build_general_section()
         self._build_customer_section()
@@ -654,6 +713,8 @@ class ConfigInspector(ttk.Frame):
         self._build_operations_section()
         self._build_arrivals_section()
         self._build_staff_section()
+        for scroll in self._scroll_views:
+            scroll.bind_children()
 
         self.set_config(self._config)
         self.select_section("general")
@@ -670,106 +731,95 @@ class ConfigInspector(ttk.Frame):
     def current_sub_key(self) -> str | None:
         return self._current_sub_key
 
-    def _build_general_section(self) -> None:
-        frame = ttk.Frame(self._container)
-        scroll = _ScrollableFrame(frame)
-        scroll.pack(fill="both", expand=True)
+    def _make_scroll_view(self, master: tk.Misc, *, padding: int = 0) -> _ScrollableFrame:
+        scroll = _ScrollableFrame(master, padding=padding)
+        self._scroll_views.append(scroll)
+        return scroll
 
+    def _add_scroll_section(self, name: str) -> ttk.Frame:
+        scroll = self._make_scroll_view(self._container)
+        self.section_frames[name] = scroll
+        return scroll.inner
+
+    def _add_section_notebook(self, name: str) -> ttk.Notebook:
+        frame = ttk.Frame(self._container)
+        self.section_frames[name] = frame
+        notebook = ttk.Notebook(frame)
+        notebook.pack(fill="both", expand=True)
+        return notebook
+
+    def _add_scroll_tab(self, notebook: ttk.Notebook, title: str) -> ttk.Frame:
+        scroll = self._make_scroll_view(notebook, padding=4)
+        notebook.add(scroll, text=title)
+        return scroll.inner
+
+    def _build_general_section(self) -> None:
         form = _AutoFormSection(
-            scroll.inner,
+            self._add_scroll_section("general"),
             GeneralConfig,
             include_scenario_name=True,
             on_field_commit=lambda fn, val: self._on_auto_field_commit("general", fn, val),
         )
-        form.pack(fill="x", expand=True)
+        form.pack(fill="x")
         self.auto_forms["general"] = form
-        self.section_frames["general"] = frame
 
     def _build_customer_section(self) -> None:
-        frame = ttk.Frame(self._container)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(1, weight=1)
+        nb = self._customer_nb = self._add_section_notebook("customer")
 
         form = _AutoFormSection(
-            frame,
+            self._add_scroll_tab(nb, "Параметры"),
             CustomerConfig,
             on_field_commit=lambda fn, val: self._on_auto_field_commit("customer", fn, val),
         )
-        form.grid(row=0, column=0, sticky="ew")
+        form.pack(fill="x")
         self.auto_forms["customer"] = form
 
-        nb = ttk.Notebook(frame)
-        nb.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
-        self._customer_nb = nb
-
-        q_tab = ttk.Frame(nb, padding=4)
-        d_tab = ttk.Frame(nb, padding=4)
-        nb.add(q_tab, text="Терпение в очереди (queue_patience)")
-        nb.add(d_tab, text="Терпение ожидания (delivery_patience)")
-
         q_editor = DistributionEditor(
-            q_tab,
+            self._add_scroll_tab(nb, "Терпение в очереди"),
             dist_cfg=self._config.customer.queue_patience,
             title="queue_patience",
             on_change=lambda d: self._on_customer_dist_change("queue_patience", d),
         )
-        q_editor.pack(fill="both", expand=True)
+        q_editor.pack(fill="x")
 
         d_editor = DistributionEditor(
-            d_tab,
+            self._add_scroll_tab(nb, "Ожидание доставки"),
             dist_cfg=self._config.customer.delivery_patience,
             title="delivery_patience",
             on_change=lambda d: self._on_customer_dist_change("delivery_patience", d),
         )
-        d_editor.pack(fill="both", expand=True)
+        d_editor.pack(fill="x")
 
         self.dist_editors["queue_patience"] = q_editor
         self.dist_editors["delivery_patience"] = d_editor
-        self.section_frames["customer"] = frame
 
     def _build_logistics_section(self) -> None:
-        frame = ttk.Frame(self._container)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(1, weight=1)
-
-        scroll = _ScrollableFrame(frame)
-        scroll.grid(row=0, column=0, sticky="ew")
-        scroll.configure(height=270)
+        nb = self._logistics_nb = self._add_section_notebook("logistics")
 
         form = _AutoFormSection(
-            scroll.inner,
+            self._add_scroll_tab(nb, "Параметры"),
             LogisticsConfig,
             on_field_commit=lambda fn, val: self._on_auto_field_commit("logistics", fn, val),
         )
-        form.pack(fill="x", expand=True)
+        form.pack(fill="x")
         self.auto_forms["logistics"] = form
 
-        nb = ttk.Notebook(frame)
-        nb.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
-        self._logistics_nb = nb
-
-        flights_tab = ttk.Frame(nb, padding=4)
-        delay_tab = ttk.Frame(nb, padding=4)
-        nb.add(flights_tab, text="Расписание рейсов (FlightSchedule)")
-        nb.add(delay_tab, text="Задержка рейса (delay_dist)")
-
         self.flight_table = FlightTableEditor(
-            flights_tab,
+            self._add_scroll_tab(nb, "Расписание рейсов"),
             flights=self._config.logistics.flights,
             on_change=self._on_flights_change,
         )
-        self.flight_table.pack(fill="both", expand=True)
+        self.flight_table.pack(fill="x")
 
         delay_editor = DistributionEditor(
-            delay_tab,
+            self._add_scroll_tab(nb, "Задержка рейса"),
             dist_cfg=self._config.logistics.delay_dist,
             title="delay_dist",
             on_change=self._on_delay_dist_change,
         )
-        delay_editor.pack(fill="both", expand=True)
+        delay_editor.pack(fill="x")
 
         self.dist_editors["delay_dist"] = delay_editor
-        self.section_frames["logistics"] = frame
 
     def _build_operations_section(self) -> None:
         frame = ttk.Frame(self._container)
@@ -801,27 +851,28 @@ class ConfigInspector(ttk.Frame):
         self.operation_combo.pack(side="left", fill="x", expand=True)
         self.operation_combo.bind("<<ComboboxSelected>>", self._on_operation_selected)
 
+        scroll = self._make_scroll_view(frame)
+        scroll.grid(row=1, column=0, sticky="nsew")
         self.operation_editor = DistributionEditor(
-            frame,
+            scroll.inner,
             dist_cfg=getattr(self._config.operations, self._selected_operation),
             title=self._op_labels[self._selected_operation],
             on_change=self._on_operation_dist_change,
         )
-        self.operation_editor.grid(row=1, column=0, sticky="nsew")
+        self.operation_editor.pack(fill="x")
         self.dist_editors["operations"] = self.operation_editor
         self.section_frames["operations"] = frame
 
     def _build_arrivals_section(self) -> None:
-        frame = ttk.Frame(self._container)
+        frame = self._add_scroll_section("arrivals")
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
 
         self.rate_curve_editor = RateCurveEditor(
             frame,
             config=self._config,
             on_change=self._on_rate_curve_change,
         )
-        self.rate_curve_editor.grid(row=0, column=0, sticky="nsew")
+        self.rate_curve_editor.grid(row=0, column=0, sticky="ew")
 
         scalar_box = ttk.LabelFrame(frame, text="Параметры потоков и дискретные распределения", padding=4)
         scalar_box.grid(row=1, column=0, sticky="ew", pady=(6, 0))
@@ -840,39 +891,25 @@ class ConfigInspector(ttk.Frame):
             },
             on_field_commit=lambda fn, val: self._on_auto_field_commit("arrivals", fn, val),
         )
-        form.pack(fill="x", expand=True)
+        form.pack(fill="x")
         self.auto_forms["arrivals"] = form
-        self.section_frames["arrivals"] = frame
 
     def _build_staff_section(self) -> None:
-        frame = ttk.Frame(self._container)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-
-        nb = ttk.Notebook(frame)
-        nb.grid(row=0, column=0, sticky="nsew")
-        self._staff_nb = nb
-
-        shifts_tab = ttk.Frame(nb, padding=4)
-        prio_tab = ttk.Frame(nb, padding=4)
-        nb.add(shifts_tab, text="Смены и ресурсы (ShiftGantt)")
-        nb.add(prio_tab, text="Приоритеты и диспетчер (PriorityTable)")
+        nb = self._staff_nb = self._add_section_notebook("staff")
 
         self.shift_gantt = ShiftGantt(
-            shifts_tab,
+            self._add_scroll_tab(nb, "Смены и ресурсы"),
             config=self._config,
             on_change=self._on_shift_gantt_change,
         )
-        self.shift_gantt.pack(fill="both", expand=True)
+        self.shift_gantt.pack(fill="x")
 
         self.priority_table = PriorityTable(
-            prio_tab,
+            self._add_scroll_tab(nb, "Приоритеты и диспетчер"),
             staff_cfg=self._config.staff,
             on_change=self._on_priority_table_change,
         )
-        self.priority_table.pack(fill="both", expand=True)
-
-        self.section_frames["staff"] = frame
+        self.priority_table.pack(fill="x")
 
     def set_config(self, config: ScenarioConfig) -> None:
         """Load a `ScenarioConfig` into all inspector forms and widgets."""
@@ -927,15 +964,9 @@ class ConfigInspector(ttk.Frame):
                 self._suppress_callbacks = False
             title = f"{title}: {target_op}"
         elif section_name == "customer":
-            if sub_key == "queue_patience":
-                self._customer_nb.select(0)
-            elif sub_key == "delivery_patience":
-                self._customer_nb.select(1)
+            self._customer_nb.select({"queue_patience": 1, "delivery_patience": 2}.get(sub_key or "", 0))
         elif section_name == "logistics":
-            if sub_key == "flights":
-                self._logistics_nb.select(0)
-            elif sub_key == "delay_dist":
-                self._logistics_nb.select(1)
+            self._logistics_nb.select({"flights": 1, "delay_dist": 2}.get(sub_key or "", 0))
         elif section_name == "staff":
             if sub_key == "shifts":
                 self._staff_nb.select(0)

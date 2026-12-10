@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font, ttk
 from typing import Any
 
 from pvzsim.model.config import SECONDS_PER_HOUR, ScenarioConfig
@@ -433,6 +433,7 @@ _BLOCK_SPECS: tuple[_BlockSpec, ...] = (
 )
 
 _BLOCK_MAP: dict[str, _BlockSpec] = {b.key: b for b in _BLOCK_SPECS}
+_COMPACT_TITLES = {"entrance": "Вход", "waiting_room": "Зал ожидания"}
 
 _CLASS_COLORS: dict[int, str] = {
     0: "#7c3aed",  # session_2 (post-fitting / waiting delivery)
@@ -634,10 +635,12 @@ class PipelineView(ttk.Frame):
         self._layout_signature = self._compute_layout_signature(cfg)
         self._pool_rebuilds += 1
 
-        is_compact = self._compact or self._canvas_w < 460
+        self._scene_compact = self._compact or self._canvas_w < 460 or self._canvas_h < 280
+        is_compact = self._scene_compact
         title_font = ("TkDefaultFont", 8 if is_compact else 9, "bold")
         sub_font = ("TkDefaultFont", 7 if is_compact else 8)
         badge_font = ("TkDefaultFont", 7 if is_compact else 8, "bold")
+        self._staff_label_font = font.Font(root=self, font=sub_font)
         is_mode_b = cfg.general.mode == "endogenous_B"
 
         # Compute bounding boxes first
@@ -706,36 +709,35 @@ class PipelineView(ttk.Frame):
             self._block_rects[spec.key] = rect_id
 
             cx = (x1 + x2) * 0.5
-            title_y = y1 + (11 if is_compact else 13)
-            sub_y = y1 + (23 if is_compact else 27)
-            cnt_y = y2 - (9 if is_compact else 11)
+            text_width = max(1, int(x2 - x1 - 8))
 
-            c.create_text(
+            title_id = c.create_text(
                 cx,
-                title_y,
-                text=spec.title,
+                y1 + 4,
+                text=_COMPACT_TITLES.get(spec.key, spec.title) if is_compact else spec.title,
                 font=title_font,
                 fill="#0f172a" if not inactive else "#64748b",
-                width=max(40, int(x2 - x1 - 6)),
+                anchor="n", justify="center", width=text_width,
                 tags=(tag,),
             )
             sub_id = c.create_text(
                 cx,
-                sub_y,
+                c.bbox(title_id)[3] + 1,
                 text=self._static_subtitle(spec, cfg),
                 font=sub_font,
                 fill="#475569",
-                width=max(40, int(x2 - x1 - 6)),
+                anchor="n", justify="center", width=text_width,
                 tags=(tag,),
             )
             self._block_subtitles[spec.key] = sub_id
 
             cnt_id = c.create_text(
                 cx,
-                cnt_y,
-                text="",
+                y2 - 4,
+                text=f"занято: 0/{len(cfg.staff.employees)}" if spec.key == "staff" else "",
                 font=badge_font,
                 fill="#0f172a",
+                anchor="s", justify="center", width=text_width,
                 tags=(tag,),
             )
             self._block_counters[spec.key] = cnt_id
@@ -754,31 +756,30 @@ class PipelineView(ttk.Frame):
                     pool_ids.append(tok_id)
                 self._token_pool[spec.key] = pool_ids
                 badge_id = c.create_text(
-                    x2 - 14,
-                    cnt_y,
+                    x2 - 5,
+                    y2 - 4,
                     text="",
                     font=badge_font,
                     fill="#b91c1c",
+                    anchor="e",
                     state="hidden",
                     tags=(tag,),
                 )
                 self._overflow_badges[spec.key] = badge_id
 
         # Pre-allocate staff status lamps, labels, and dashed binding lines inside/from "staff" block
-        sx1, sy1, sx2, sy2 = self._block_bboxes["staff"]
+        sx1, _, sx2, _ = self._block_bboxes["staff"]
         self._staff_emp_ids = [f"E:{e.emp_id}" if not str(e.emp_id).startswith("E:") else str(e.emp_id) for e in cfg.staff.employees]
-        if not self._staff_emp_ids:
-            self._staff_emp_ids = ["E:E1"]
-
-        top_y = sy1 + (30 if is_compact else 36)
-        avail_h = max(24.0, (sy2 - 16) - top_y)
-        n_emp = len(self._staff_emp_ids)
-        step_y = avail_h / max(1, n_emp)
-        lamp_r = 5.0 if is_compact else 6.5
+        top_y = c.bbox(self._block_subtitles["staff"])[3] + 3
+        avail_h = max(0.0, c.bbox(self._block_counters["staff"])[1] - 3 - top_y)
+        step_y = avail_h / max(1, len(self._staff_emp_ids))
+        lamp_r = min(5.0 if is_compact else 6.5, max(0.0, (step_y - 1) / 2))
+        lx = sx1 + lamp_r + 7
+        self._staff_label_width = sx2 - 4 - (lx + lamp_r + 4)
+        label_state = "normal" if step_y >= self._staff_label_font.metrics("linespace") + 2 else "hidden"
 
         for idx, emp_key in enumerate(self._staff_emp_ids):
             ly = top_y + (idx + 0.5) * step_y
-            lx = sx1 + (14 if is_compact else 18)
             line_id = c.create_line(
                 lx,
                 ly,
@@ -798,6 +799,7 @@ class PipelineView(ttk.Frame):
                 fill=_STAFF_STATUS_COLORS["OFF_SHIFT"],
                 outline="#1e293b",
                 width=1.0,
+                state="normal" if lamp_r >= 1.0 else "hidden",
                 tags=("block:staff",),
             )
             short_name = emp_key.split(":", 1)[-1]
@@ -805,9 +807,10 @@ class PipelineView(ttk.Frame):
                 lx + lamp_r + 4,
                 ly,
                 anchor="w",
-                text=f"{short_name}: OFF",
-                font=sub_font,
+                text=self._fit_staff_label(short_name, "OFF"),
+                font=self._staff_label_font,
                 fill="#1e293b",
+                state=label_state,
                 tags=("block:staff",),
             )
             self._staff_slots.append(
@@ -820,6 +823,13 @@ class PipelineView(ttk.Frame):
                     "line_id": line_id,
                 }
             )
+
+    def _fit_staff_label(self, employee: str, status: str) -> str:
+        full_label = f"{employee}: {status}"
+        for label in (full_label, employee):
+            if self._staff_label_font.measure(label) <= self._staff_label_width:
+                return label
+        return ""
 
     def _handle_block_click(self, section: str, sub_key: str | None) -> None:
         if self._on_block_click is not None:
@@ -850,43 +860,48 @@ class PipelineView(ttk.Frame):
         if pool is None or bbox is None:
             return
 
-        x1, y1, x2, y2 = bbox
-        is_compact = self._compact or self._canvas_w < 460
-        top_pad = 32 if is_compact else 38
-        bot_pad = 18 if is_compact else 22
-        pad_x = 8.0
-        usable_w = max(16.0, (x2 - x1) - 2.0 * pad_x)
-        usable_h = max(14.0, (y2 - y1) - top_pad - bot_pad)
+        c = self.canvas
+        x1, _, x2, _ = bbox
+        left, right = x1 + 5, x2 - 5
+        top = c.bbox(self._block_subtitles[block_key])[3] + 3
+        bottom = c.bbox(self._block_counters[block_key])[1] - 3
+        usable_h = max(0.0, bottom - top)
+        if badge_id is not None:
+            extra = max(0, int(count) - len(pool))
+            if extra > 0 and usable_h > 0:
+                c.coords(badge_id, right, (top + bottom) / 2)
+                c.itemconfigure(badge_id, text=f"+{extra}", state="normal")
+                bx1, by1, _bx2, by2 = c.bbox(badge_id)
+                if by1 >= top and by2 <= bottom and bx1 >= left:
+                    right = bx1 - 3
+                else:
+                    c.itemconfigure(badge_id, state="hidden")
+            else:
+                c.itemconfigure(badge_id, state="hidden")
 
+        usable_w = max(0.0, right - left)
         n_show = min(max(0, int(count)), len(pool))
         cols = min(4, max(1, int(usable_w // 14)))
         rows = max(1, (len(pool) + cols - 1) // cols)
+        is_compact = self._scene_compact
         r = 4.0 if is_compact else 5.0
         if is_parcel:
             r = 3.5 if is_compact else 4.5
-        dx = usable_w / max(cols, 1)
-        dy = min(14.0, usable_h / max(rows, 1))
+        dx = usable_w / cols
+        dy = min(14.0, usable_h / rows)
+        r = min(r, (dx - 2) / 2, (dy - 2) / 2)
 
-        c = self.canvas
         for idx, item_id in enumerate(pool):
-            if idx < n_show:
+            if idx < n_show and r >= 1.0:
                 row = idx // cols
                 col = idx % cols
-                cx = x1 + pad_x + (col + 0.5) * dx
-                cy = y1 + top_pad + (row + 0.5) * dy
+                cx = left + (col + 0.5) * dx
+                cy = top + (row + 0.5) * dy
                 col_hex = colors[idx] if idx < len(colors) else ("#ea580c" if is_parcel else "#2563eb")
                 c.coords(item_id, cx - r, cy - r, cx + r, cy + r)
                 c.itemconfigure(item_id, fill=col_hex, state="normal")
             else:
                 c.itemconfigure(item_id, state="hidden")
-
-        if badge_id is not None:
-            extra = max(0, int(count) - len(pool))
-            if extra > 0:
-                c.coords(badge_id, x2 - 14, y2 - (9 if is_compact else 11))
-                c.itemconfigure(badge_id, text=f"+{extra}", state="normal")
-            else:
-                c.itemconfigure(badge_id, state="hidden")
 
     def render_state(self, state: ReplayState, config: ScenarioConfig | None = None) -> None:
         """Render ``state`` onto the Canvas using only ``coords`` and ``itemconfigure`` on pooled items."""
@@ -913,31 +928,30 @@ class PipelineView(ttk.Frame):
         # 2. Queue block (customer/task tokens colored by priority class)
         q_colors = [_CLASS_COLORS.get(state.entity_classes.get(ent, 1), "#2563eb") for ent in state.queue_items]
         q_display_n = max(state.queue_len, len(state.queue_items))
-        self._layout_tokens_in_block("queue", q_display_n, q_colors, is_parcel=False)
         c.itemconfigure(
             self._block_counters["queue"],
             text=f"L_q={state.queue_len}/{cfg.customer.K_q}",
         )
+        self._layout_tokens_in_block("queue", q_display_n, q_colors, is_parcel=False)
 
         # 3. Counter block
         cnt_colors = [_CLASS_COLORS.get(state.entity_classes.get(ent, 1), "#0891b2") for ent in state.counter_items]
-        self._layout_tokens_in_block("counter", len(state.counter_items), cnt_colors, is_parcel=False)
         c.itemconfigure(
             self._block_counters["counter"],
             text=f"актив:{len(state.counter_items)} | выд:{state.served_count}",
         )
+        self._layout_tokens_in_block("counter", len(state.counter_items), cnt_colors, is_parcel=False)
 
         # 4. Fitting rooms
         fit_colors = ["#16a34a"] * len(state.fitting_items)
-        self._layout_tokens_in_block("fitting", len(state.fitting_items), fit_colors, is_parcel=False)
         c.itemconfigure(
             self._block_counters["fitting"],
             text=f"{len(state.fitting_items)}/{cfg.staff.c_fitting}",
         )
+        self._layout_tokens_in_block("fitting", len(state.fitting_items), fit_colors, is_parcel=False)
 
         # 5. Waiting delivery room
         wait_colors = ["#a21caf"] * len(state.waiting_delivery_items)
-        self._layout_tokens_in_block("waiting_room", len(state.waiting_delivery_items), wait_colors, is_parcel=False)
         if is_mode_b:
             c.itemconfigure(
                 self._block_counters["waiting_room"],
@@ -945,18 +959,18 @@ class PipelineView(ttk.Frame):
             )
         else:
             c.itemconfigure(self._block_counters["waiting_room"], text="—")
+        self._layout_tokens_in_block("waiting_room", len(state.waiting_delivery_items), wait_colors, is_parcel=False)
 
         # 6. Dock
         dock_n = state.dock_count if is_mode_b else 0
-        self._layout_tokens_in_block("dock", dock_n, ["#ca8a04"] * min(dock_n, self._max_tokens), is_parcel=True)
         c.itemconfigure(
             self._block_counters["dock"],
             text=f"док: {state.dock_count}" if is_mode_b else "—",
         )
+        self._layout_tokens_in_block("dock", dock_n, ["#ca8a04"] * min(dock_n, self._max_tokens), is_parcel=True)
 
         # 7. Shelves (I(t) / K_s + overflow)
         shelf_n = state.shelf_count if is_mode_b else 0
-        self._layout_tokens_in_block("shelves", shelf_n, ["#ea580c"] * min(shelf_n, self._max_tokens), is_parcel=True)
         if is_mode_b:
             ovf_sfx = f" (+{state.overflow_count} рез.)" if state.overflow_count > 0 else ""
             c.itemconfigure(
@@ -965,14 +979,15 @@ class PipelineView(ttk.Frame):
             )
         else:
             c.itemconfigure(self._block_counters["shelves"], text="—")
+        self._layout_tokens_in_block("shelves", shelf_n, ["#ea580c"] * min(shelf_n, self._max_tokens), is_parcel=True)
 
         # 8. Returns
         ret_n = state.return_count if is_mode_b else 0
-        self._layout_tokens_in_block("returns", ret_n, ["#e11d48"] * min(ret_n, self._max_tokens), is_parcel=True)
         c.itemconfigure(
             self._block_counters["returns"],
             text=f"возвр: {state.return_count}" if is_mode_b else "—",
         )
+        self._layout_tokens_in_block("returns", ret_n, ["#e11d48"] * min(ret_n, self._max_tokens), is_parcel=True)
 
         # 9. Staff status lamps & dashed binding lines
         busy_cnt = 0
@@ -985,10 +1000,10 @@ class PipelineView(ttk.Frame):
             color = _STAFF_STATUS_COLORS.get(st, "#64748b")
             short_st = _STAFF_SHORT_LABEL.get(st, st[:4])
             c.itemconfigure(slot["lamp_id"], fill=color)
-            c.itemconfigure(slot["label_id"], text=f"{raw_id}: {short_st}")
+            c.itemconfigure(slot["label_id"], text=self._fit_staff_label(raw_id, short_st))
 
             binding = state.staff_bindings.get(emp_key) or state.staff_bindings.get(raw_id)
-            if binding and st in BUSY_STATES:
+            if binding and st in BUSY_STATES and c.itemcget(slot["lamp_id"], "state") != "hidden":
                 target_station = str(binding.get("station", "counter"))
                 if target_station not in self._block_bboxes:
                     target_station = "counter"

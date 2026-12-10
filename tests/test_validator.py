@@ -82,11 +82,10 @@ def test_healthy_two_staff_config_has_no_warnings() -> None:
     [
         (lambda c: setattr(c.operations.identify, "scv", -0.1), "DIST_INVALID_SCV"),
         (
-            lambda c: (
-                setattr(c.general, "open_sec", 18.0 * SECONDS_PER_HOUR),
-                setattr(c.general, "close_sec", 12.0 * SECONDS_PER_HOUR),
+            lambda c: setattr(
+                c.staff.employees[0].shifts[0], "start_sec", 22.0 * SECONDS_PER_HOUR
             ),
-            "GENERAL_OPEN_AFTER_CLOSE",
+            "STAFF_INVALID_SHIFT_INTERVAL",
         ),
         (lambda c: setattr(c.staff, "employees", []), "STAFF_EMPTY_SCHEDULE"),
         (
@@ -207,7 +206,6 @@ def test_invalid_sampler_specification_returns_error_without_raising() -> None:
 def test_general_and_arrivals_validation_errors() -> None:
     cfg = ScenarioConfig.default_ozon()
     cfg.general.mode = "invalid_mode"
-    cfg.general.close_policy = "invalid_policy"
     cfg.general.horizon_days = 2.0
     cfg.general.warmup_days = 5.0
     cfg.arrivals.breaks_sec = [36000.0, 32400.0, 40000.0]  # non-monotonic & length mismatch
@@ -221,7 +219,6 @@ def test_general_and_arrivals_validation_errors() -> None:
     assert not res.is_valid
     for expected in (
         "GENERAL_INVALID_MODE",
-        "GENERAL_INVALID_CLOSE_POLICY",
         "GENERAL_WARMUP_EXCEEDS_HORIZON",
         "ARRIVALS_BREAKS_NOT_MONOTONIC",
         "ARRIVALS_VISIT_LENGTH_MISMATCH",
@@ -295,9 +292,9 @@ def test_customer_staff_logistics_validation_errors() -> None:
         assert _has_code(res.errors, expected)
 
 
-def test_staff_zero_coverage_warning_respects_break_policy() -> None:
+def test_load_profile_distinguishes_shift_gaps_and_scheduled_breaks() -> None:
     cfg = _healthy_two_staff_config()
-    # Uncovered gap 12:00-14:00 with break_policy="ignore"
+    # The PVZ is closed in the gap between shifts from 12:00 to 14:00.
     cfg.staff.employees = [
         EmployeeConfig(
             emp_id="E1",
@@ -310,10 +307,12 @@ def test_staff_zero_coverage_warning_respects_break_policy() -> None:
     ]
     res_uncovered = validate_config(cfg)
     assert res_uncovered.is_valid is True
-    assert _has_code(res_uncovered.warnings, "STAFF_ZERO_COVERAGE")
-    assert math.isinf(res_uncovered.rho_max)
+    assert not _has_code(res_uncovered.warnings, "STAFF_ZERO_COVERAGE")
+    assert math.isfinite(res_uncovered.rho_max)
+    gap = [iv for iv in res_uncovered.rho_profile if 12.0 * SECONDS_PER_HOUR <= iv.start_sec < 14.0 * SECONDS_PER_HOUR]
+    assert gap and all(iv.staff_count == iv.total_work_rate == iv.rho == 0.0 for iv in gap)
 
-    # Intentional break 13:00-13:30 with break_policy="zero_cap" suppresses zero-coverage warning
+    # In contrast, a break within a shift still contributes to the diagnostic load profile.
     cfg_break = _healthy_two_staff_config()
     cfg_break.staff.break_policy = "zero_cap"
     cfg_break.staff.employees = [
@@ -333,6 +332,20 @@ def test_staff_zero_coverage_warning_respects_break_policy() -> None:
     res_break = validate_config(cfg_break)
     assert res_break.is_valid is True
     assert not _has_code(res_break.warnings, "STAFF_ZERO_COVERAGE")
+    assert any(iv.start_sec == 13.0 * SECONDS_PER_HOUR and iv.staff_count == 0 for iv in res_break.rho_profile)
+
+
+def test_weekday_schedule_scales_visits_and_staff_in_load_estimate() -> None:
+    cfg = ScenarioConfig.default_ozon()
+    cfg.general.mode = "exogenous_A"
+    cfg.staff.employees = [EmployeeConfig(weekdays=[0, 2, 4])]
+    cfg.arrivals.return_only_share = 0.0
+    cfg.arrivals.weekday_mults = [1.0, 0.5, 2.0, 0.5, 3.0, 0.5, 0.5]
+
+    res = validate_config(cfg)
+    assert res.is_valid
+    assert res.flow_balance.daily_orders == pytest.approx(165.0 * 6 / 7)
+    assert all(iv.staff_count == pytest.approx(3 / 7) for iv in res.rho_profile)
 
 
 def test_rho_accounts_for_fitting_lock_and_exogenous_a_mode() -> None:

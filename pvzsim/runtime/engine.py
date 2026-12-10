@@ -14,7 +14,6 @@ from pvzsim.model.validator import validate_config
 from pvzsim.runtime.trace import VALID_LEVELS, TraceLogger
 
 VALID_MODES: frozenset[str] = frozenset({"exogenous_A", "endogenous_B"})
-VALID_CLOSE_POLICIES: frozenset[str] = frozenset({"serve_queued", "hard_close"})
 
 
 def _validate_dist_basic(name: str, dist: DistConfig) -> None:
@@ -42,11 +41,6 @@ def validate_config_basic(config: ScenarioConfig) -> None:
     gen = config.general
     if gen.mode not in VALID_MODES:
         raise ValueError(f"Invalid general.mode {gen.mode!r}; expected one of {sorted(VALID_MODES)}")
-    if gen.close_policy not in VALID_CLOSE_POLICIES:
-        raise ValueError(
-            f"Invalid general.close_policy {gen.close_policy!r}; "
-            f"expected one of {sorted(VALID_CLOSE_POLICIES)}"
-        )
     if not math.isfinite(gen.horizon_days) or gen.horizon_days <= 0.0:
         raise ValueError(f"general.horizon_days must be > 0, got {gen.horizon_days!r}")
     if not math.isfinite(gen.warmup_days) or gen.warmup_days < 0.0:
@@ -54,11 +48,6 @@ def validate_config_basic(config: ScenarioConfig) -> None:
     if gen.warmup_days > gen.horizon_days:
         raise ValueError(
             f"general.warmup_days ({gen.warmup_days}) cannot exceed horizon_days ({gen.horizon_days})"
-        )
-    if not gen.round_the_clock and gen.open_sec >= gen.close_sec:
-        raise ValueError(
-            f"general.open_sec ({gen.open_sec}) must be < close_sec ({gen.close_sec}) "
-            "when round_the_clock is False"
         )
 
     arr = config.arrivals

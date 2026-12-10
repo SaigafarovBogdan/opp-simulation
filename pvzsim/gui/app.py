@@ -12,6 +12,7 @@ from pvzsim.gui.experiments_ui import ExperimentsPanel
 from pvzsim.gui.inspector import ConfigInspector
 from pvzsim.gui.pipeline_view import PipelineView
 from pvzsim.gui.replay_panel import ReplayPanel
+from pvzsim.gui.widgets._layout import wrap_label
 from pvzsim.model.config import OperationsConfig, ScenarioConfig
 from pvzsim.model.validator import ValidationResult, validate_config
 
@@ -45,6 +46,7 @@ class ValidatorPanel(ttk.Frame):
 
         summary_bar = ttk.Frame(self, padding=(0, 0, 0, 4))
         summary_bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        summary_bar.columnconfigure(2, weight=1)
 
         self._badge_var = tk.StringVar(value="Статус: —")
         self._badge_label = ttk.Label(
@@ -53,13 +55,17 @@ class ValidatorPanel(ttk.Frame):
             font=("TkDefaultFont", 9, "bold"),
             padding=(6, 2),
         )
-        self._badge_label.pack(side="left", padx=(0, 12))
+        self._badge_label.grid(row=0, column=0, sticky="w", padx=(0, 12))
 
         self._rho_var = tk.StringVar(value="ρ_mean: — | ρ_max: —")
-        ttk.Label(summary_bar, textvariable=self._rho_var).pack(side="left", padx=(0, 16))
+        ttk.Label(summary_bar, textvariable=self._rho_var).grid(
+            row=0, column=1, sticky="w", padx=(0, 16)
+        )
 
         self._a1_var = tk.StringVar(value="Баланс A1: —")
-        ttk.Label(summary_bar, textvariable=self._a1_var).pack(side="left")
+        a1_label = ttk.Label(summary_bar, textvariable=self._a1_var, wraplength=520)
+        a1_label.grid(row=0, column=2, sticky="ew")
+        wrap_label(a1_label)
 
         columns = ("level", "code", "field", "message")
         self.tree = ttk.Treeview(self, columns=columns, show="headings", height=5)
@@ -232,7 +238,8 @@ class PVZMainWindow(ttk.Frame):
         left_pane.columnconfigure(0, weight=1)
         left_pane.rowconfigure(0, weight=1)
         left_pane.rowconfigure(1, weight=1)
-        top_pane.add(left_pane, weight=1)
+        # Keep navigation at its requested width and give extra space to the inspector.
+        top_pane.add(left_pane, weight=0)
 
         tree_frame = ttk.LabelFrame(left_pane, text="Разделы ScenarioConfig", padding=4)
         tree_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 4))
@@ -269,7 +276,7 @@ class PVZMainWindow(ttk.Frame):
         right_pane = ttk.Frame(top_pane, padding=4)
         right_pane.columnconfigure(0, weight=1)
         right_pane.rowconfigure(0, weight=1)
-        top_pane.add(right_pane, weight=3)
+        top_pane.add(right_pane, weight=1)
 
         self.inspector = ConfigInspector(
             right_pane,
@@ -501,7 +508,7 @@ class PVZMainWindow(ttk.Frame):
 
 
 class PVZApp(tk.Tk):
-    """Top-level Tkinter window hosting `PVZMainWindow` and the application menu."""
+    """Top-level Tkinter window hosting `PVZMainWindow`."""
 
     def __init__(
         self,
@@ -519,20 +526,6 @@ class PVZApp(tk.Tk):
 
         self.main_window = PVZMainWindow(self, config=config, on_run=on_run)
         self.main_window.grid(row=0, column=0, sticky="nsew")
-
-        self._build_menu()
-
-    def _build_menu(self) -> None:
-        menubar = tk.Menu(self)
-        file_menu = tk.Menu(menubar, tearoff=False)
-        file_menu.add_command(label="Открыть JSON...", command=lambda: self.open_json())
-        file_menu.add_command(label="Сохранить JSON...", command=lambda: self.save_json())
-        file_menu.add_separator()
-        file_menu.add_command(label="Сбросить в базовый Озон", command=self.reset_default_ozon)
-        file_menu.add_separator()
-        file_menu.add_command(label="Выход", command=self.destroy)
-        menubar.add_cascade(label="Файл", menu=file_menu)
-        self.configure(menu=menubar)
 
     @property
     def config(self) -> ScenarioConfig:

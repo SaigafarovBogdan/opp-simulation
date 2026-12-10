@@ -30,7 +30,6 @@ def _make_base_mode_b(
     horizon_days: float = 1.0,
     open_sec: float = 9.0 * SECONDS_PER_HOUR,
     close_sec: float = 21.0 * SECONDS_PER_HOUR,
-    close_policy: str = "serve_queued",
     employees: list[EmployeeConfig] | None = None,
     break_policy: str = "ignore",
     dispatch_policy: str = "non_preemptive_steps",
@@ -55,9 +54,6 @@ def _make_base_mode_b(
     cfg.general.mode = "endogenous_B"
     cfg.general.horizon_days = horizon_days
     cfg.general.warmup_days = 0.0
-    cfg.general.open_sec = open_sec
-    cfg.general.close_sec = close_sec
-    cfg.general.close_policy = close_policy
 
     cfg.arrivals.breaks_sec = [0.0, SECONDS_PER_DAY]
     cfg.arrivals.rates_visit_per_sec = [1.0 / SECONDS_PER_HOUR]
@@ -412,8 +408,6 @@ def test_zero_cap_break_c1_mode_a_entrance_closed_queue_pauses_and_reneges() -> 
         cfg.general.mode = "exogenous_A"
         cfg.general.horizon_days = 1.0
         cfg.general.warmup_days = 0.0
-        cfg.general.open_sec = open_sec
-        cfg.general.close_sec = close_sec
         cfg.arrivals.return_only_share = 0.0
         cfg.arrivals.p_notready = 0.0
         cfg.customer.p_fitting = 0.0
@@ -544,8 +538,6 @@ def test_zero_cap_break_c2_single_break_keeps_entrance_open() -> None:
     cfg.general.mode = "exogenous_A"
     cfg.general.horizon_days = 1.0
     cfg.general.warmup_days = 0.0
-    cfg.general.open_sec = open_sec
-    cfg.general.close_sec = close_sec
     cfg.arrivals.return_only_share = 0.0
     cfg.arrivals.p_notready = 0.0
     cfg.customer.p_fitting = 0.0
@@ -573,25 +565,22 @@ def test_zero_cap_break_c2_single_break_keeps_entrance_open() -> None:
     assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(3600.0)
 
 
-def test_zero_cap_break_hard_close_while_on_break_ends_shift_cleanly() -> None:
-    """When hard_close fires while an employee is ON_BREAK, they transition ON_BREAK -> OFF_SHIFT."""
+def test_zero_cap_break_ending_at_shift_end_goes_off_shift() -> None:
+    """An employee can go straight from ON_BREAK to OFF_SHIFT at the end of their shift."""
     open_sec = 9.0 * 3600
     close_sec = 13.5 * 3600
     b_start = 13.0 * 3600
-    b_end = 14.0 * 3600
+    b_end = close_sec
 
     cfg = ScenarioConfig.default_ozon()
     cfg.general.mode = "exogenous_A"
     cfg.general.horizon_days = 1.0
     cfg.general.warmup_days = 0.0
-    cfg.general.open_sec = open_sec
-    cfg.general.close_sec = close_sec
-    cfg.general.close_policy = "hard_close"
     cfg.staff.break_policy = "zero_cap"
     cfg.staff.employees = [
         EmployeeConfig(
             emp_id="E1",
-            shifts=[ShiftInterval(start_sec=open_sec, end_sec=14.0 * 3600, break_start_sec=b_start, break_end_sec=b_end)],
+            shifts=[ShiftInterval(start_sec=open_sec, end_sec=close_sec, break_start_sec=b_start, break_end_sec=b_end)],
         )
     ]
 

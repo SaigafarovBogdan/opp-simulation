@@ -49,6 +49,7 @@ from pvzsim.model.config import (
     ScenarioConfig,
     ShiftInterval,
 )
+from pvzsim.model.schedule import daily_open_windows
 from pvzsim.model.validator import validate_config
 from pvzsim.runtime.engine import run as engine_run
 
@@ -294,6 +295,22 @@ def test_compute_daily_staff_hours_exact() -> None:
         )
     ]
     assert compute_daily_staff_hours(cfg) == pytest.approx(3.0)
+
+
+def test_candidate_schedules_keep_opening_windows_and_days_off() -> None:
+    base = ScenarioConfig.default_ozon()
+    hour = SECONDS_PER_HOUR
+    base.staff.employees = [
+        EmployeeConfig(weekdays=[0, 2], shifts=[ShiftInterval(9 * hour, 11 * hour), ShiftInterval(16 * hour, 20 * hour)]),
+        EmployeeConfig(weekdays=[4], shifts=[ShiftInterval(14 * hour, 18 * hour)]),
+    ]
+    expected = [daily_open_windows(base.staff, day_idx) for day_idx in range(7)]
+
+    candidates = generate_candidate_shift_configs(base)
+    assert candidates
+    assert compute_daily_staff_hours(candidates[0]) == pytest.approx(16 / 7)
+    for candidate in candidates:
+        assert [daily_open_windows(candidate.staff, day_idx) for day_idx in range(7)] == expected
 
 
 def test_optimize_staffing_schedule_selects_min_feasible_hours() -> None:

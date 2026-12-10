@@ -359,8 +359,7 @@ def test_staff_agent_yields_at_safe_point_on_shift_end_and_handoff() -> None:
     assert task.t_enq == 40.0  # preserved on requeue!
 
 
-def test_close_policies_serve_queued_vs_hard_close() -> None:
-    # 1) serve_queued: queued customers are drained in overtime past shift_end
+def test_close_drains_queued_customers_in_overtime() -> None:
     env1 = simpy.Environment()
     cfg1 = StaffConfig(employees=[EmployeeConfig(emp_id="E1", shifts=[ShiftInterval(0.0, 100.0)])])
     pool1 = StaffPool(env=env1, staff_cfg=cfg1)
@@ -371,7 +370,7 @@ def test_close_policies_serve_queued_vs_hard_close() -> None:
         pool1.enqueue(Task("T1", "session_1", 1, [Step("s", 20.0)], on_done=lambda t, n: done1.append((t.task_id, n))))
         pool1.enqueue(Task("T2", "session_1", 1, [Step("s", 15.0)], on_done=lambda t, n: done1.append((t.task_id, n))))
         yield env1.timeout(10.0)  # t = 100.0
-        pool1.close_now(100.0, hard_close=False)
+        pool1.close_now(100.0)
 
     env1.process(sim1())
     env1.run(until=200.0)
@@ -379,35 +378,11 @@ def test_close_policies_serve_queued_vs_hard_close() -> None:
     assert pool1.queue_len() == 0
     assert pool1.agents[0].state == "OFF_SHIFT"
 
-    # 2) hard_close: queued customers are cancelled immediately at close, active task finishes
-    env2 = simpy.Environment()
-    tl2 = TraceLogger(level="full")
-    cfg2 = StaffConfig(employees=[EmployeeConfig(emp_id="E1", shifts=[ShiftInterval(0.0, 100.0)])])
-    pool2 = StaffPool(env=env2, staff_cfg=cfg2, trace_logger=tl2)
-    done2: list[tuple[str, float]] = []
-    cancelled_list: list[Task] = []
 
-    def sim2() -> object:
-        yield env2.timeout(90.0)
-        pool2.enqueue(Task("T1", "session_1", 1, [Step("s", 20.0)], on_done=lambda t, n: done2.append((t.task_id, n))))
-        pool2.enqueue(Task("T2", "session_1", 1, [Step("s", 15.0)], on_done=lambda t, n: done2.append((t.task_id, n))))
-        yield env2.timeout(10.0)  # t = 100.0
-        cancelled_list.extend(pool2.close_now(100.0, hard_close=True))
-
-    env2.process(sim2())
-    env2.run(until=200.0)
-    assert done2 == [("T1", 110.0)]
-    assert [t.task_id for t in cancelled_list] == ["T2"]
-    assert cancelled_list[0].cancelled is True
-    assert pool2.queue_len() == 0
-    assert pool2.agents[0].state == "OFF_SHIFT"
-    assert any(ev.kind == "queue_deq" and ev.data.get("reason") == "hard_close" for ev in tl2.events)
-
-
-def test_round_the_clock_and_overlapping_shifts_and_littles_law() -> None:
-    # 1) round_the_clock with idle and busy accounting
+def test_full_day_and_overlapping_shifts_and_littles_law() -> None:
+    # 1) Full-day shifts with idle and busy accounting
     env = simpy.Environment()
-    cfg = StaffConfig(employees=[EmployeeConfig(emp_id="E1", shifts=[ShiftInterval(9 * 3600.0, 21 * 3600.0)])])
+    cfg = StaffConfig(employees=[EmployeeConfig(emp_id="E1", shifts=[ShiftInterval(0.0, SECONDS_PER_DAY)])])
     wait_sum = 0.0
     q_integral = 0.0
     last_q_t = 0.0
@@ -427,7 +402,6 @@ def test_round_the_clock_and_overlapping_shifts_and_littles_law() -> None:
     pool = StaffPool(
         env=env,
         staff_cfg=cfg,
-        round_the_clock=True,
         horizon_sec=horizon,
         on_queue_change=on_q_change,
         on_task_wait=on_wait,

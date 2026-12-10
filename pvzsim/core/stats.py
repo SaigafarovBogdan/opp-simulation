@@ -422,7 +422,7 @@ class StatsCollector:
         self._lq_acc_full.add_delta(t_val, 1.0)
 
     def record_queue_deq(self, t: float, task_id: str) -> None:
-        """Record task exit from ``StaffPool.TaskQueue`` (served, cancelled, or hard_close)."""
+        """Record task exit from ``StaffPool.TaskQueue`` by dispatch or cancellation."""
         t_val = _check_finite("t", t)
         if task_id not in self._active_queue_enq:
             raise ValueError(f"Task {task_id!r} is not currently active in queue")
@@ -623,7 +623,7 @@ class StatsCollector:
             self._dwell_times.append(max(0.0, t_val - float(arrived_at)))
 
     def record_overtime(self, t_end_work: float, close_t: float) -> float:
-        """Record post-CLOSE overtime if work finished after ``close_t``."""
+        """Record time from closure to the last work, capped by reopening or run end."""
         end_val = _check_finite("t_end_work", t_end_work)
         close_val = _check_finite("close_t", close_t)
         if end_val > close_val and end_val > self._warmup_end:

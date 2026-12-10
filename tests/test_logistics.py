@@ -25,10 +25,7 @@ def _make_logistics_config(
     *,
     horizon_days: float = 1.0,
     warmup_days: float = 0.0,
-    round_the_clock: bool = False,
-    close_policy: str = "serve_queued",
-    open_sec: float = 9.0 * SECONDS_PER_HOUR,
-    close_sec: float = 21.0 * SECONDS_PER_HOUR,
+    shift: ShiftInterval | None = None,
     notify_at: str = "shelve",
     overflow_policy: str = "BLOCK",
     k_s: int = 100,
@@ -50,10 +47,6 @@ def _make_logistics_config(
     cfg.general.mode = "endogenous_B"
     cfg.general.horizon_days = horizon_days
     cfg.general.warmup_days = warmup_days
-    cfg.general.round_the_clock = round_the_clock
-    cfg.general.close_policy = close_policy
-    cfg.general.open_sec = open_sec
-    cfg.general.close_sec = close_sec
 
     cfg.arrivals.parcels_per_order_pmf = {1: 1.0}
     cfg.arrivals.cox_cv = 0.0
@@ -78,13 +71,8 @@ def _make_logistics_config(
     if flights is not None:
         cfg.logistics.flights = flights
 
-    shifts = (
-        [ShiftInterval(start_sec=0.0, end_sec=SECONDS_PER_DAY)]
-        if round_the_clock
-        else [ShiftInterval(start_sec=open_sec, end_sec=close_sec)]
-    )
     cfg.staff.employees = [
-        EmployeeConfig(emp_id=f"E{i+1}", name=f"Staff {i+1}", shifts=list(shifts))
+        EmployeeConfig(emp_id=f"E{i+1}", name=f"Staff {i+1}", shifts=[shift or ShiftInterval()])
         for i in range(n_staff)
     ]
     return cfg
@@ -203,7 +191,7 @@ def test_receive_yields_at_safe_point_and_resumes_from_next_step() -> None:
     ]
     cfg = _make_logistics_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         flights=flights,
         unload_mean=10.0,
         scan_mean=10.0,
@@ -286,7 +274,7 @@ def test_dock_to_ready_vs_dock_to_stock_by_notify_at() -> None:
     def run_for_notify(notify_at: str) -> tuple[dict[str, object], list[tuple[float, float]]]:
         cfg = _make_logistics_config(
             horizon_days=1.0,
-            round_the_clock=True,
+            shift=ShiftInterval(0.0, SECONDS_PER_DAY),
             flights=flights,
             notify_at=notify_at,
             unload_mean=50.0,
@@ -334,24 +322,19 @@ def test_dock_to_ready_vs_dock_to_stock_by_notify_at() -> None:
 
 
 def test_three_day_carryover_expiry_outbound_and_conservation() -> None:
-    """3-day run with hard_close carry-over, OPEN expiry scan, outbound returns, and Little's Law."""
-    # F1 arrives at 10:00 (processed same day), F2 arrives at 20:55 (only 5 min before hard_close at 21:00 ->
-    # carry-over AT_DOCK / ACCEPTED across midnight to next day OPEN at 09:00!).
+    """3-day run with overnight carry-over, OPEN expiry scan, outbound returns, and Little's Law."""
+    # F1 arrives during the shift. F2 arrives after closing and is processed after the next opening.
     flights = [
         FlightSchedule(flight_id="F1", arrival_sec=10.0 * 3600, cutoff_sec=8.0 * 3600, is_outbound=False),
-        FlightSchedule(flight_id="F2", arrival_sec=20.9 * 3600, cutoff_sec=18.0 * 3600, is_outbound=False),
+        FlightSchedule(flight_id="F2", arrival_sec=21.1 * 3600, cutoff_sec=18.0 * 3600, is_outbound=False),
     ]
     cfg = _make_logistics_config(
         horizon_days=3.0,
-        round_the_clock=False,
-        close_policy="hard_close",
-        open_sec=9.0 * 3600,
-        close_sec=21.0 * 3600,
         flights=flights,
         outbound_arrival_sec=19.5 * 3600,
         t_store_days=1.0,  # 24h retention -> items from Day 0 expire by Day 2 OPEN
         p_cancel=0.0,
-        unload_mean=240.0,  # 4 min unload -> F2 at 20:54 won't finish shelving before 21:00 hard_close!
+        unload_mean=240.0,
         scan_mean=30.0,
         shelve_mean=40.0,
         outbound_prep_mean=60.0,
@@ -376,8 +359,7 @@ def test_three_day_carryover_expiry_outbound_and_conservation() -> None:
     assert metrics["orders_generated"] > 0
     assert metrics["initial_stock_orders"] == 5
 
-    # Carry-over happened across close/open: check day-0 F2 had uncompleted work at 21:00 CLOSE
-    # and was completed next day (no orders lost; all F2:D0 and F2:D1 orders finished processing)
+    # Both overnight flights finished processing after their next opening.
     assert sim.scheduler.shipments_by_id["F2:D0"].state == "PROCESSED"
     assert sim.scheduler.shipments_by_id["F2:D1"].state == "PROCESSED"
 
@@ -391,22 +373,21 @@ def test_three_day_carryover_expiry_outbound_and_conservation() -> None:
     assert storage_stats["little_shelf_diff_full"] < 1e-6
 
 
-def test_overnight_carryover_dock_and_accepted_snapshot_and_resume() -> None:
-    """Verify AT_DOCK/ACCEPTED items remain overnight after hard_close and finish after OPEN."""
+def test_flight_in_shift_gap_stays_at_dock_until_reopening() -> None:
+    """An inbound flight between shifts stages its parcels until the next opening."""
     flights = [
-        FlightSchedule(flight_id="F_LATE", arrival_sec=20.95 * 3600, cutoff_sec=18.0 * 3600, is_outbound=False),
+        FlightSchedule(flight_id="F_GAP", arrival_sec=13.0 * 3600, cutoff_sec=11.5 * 3600, is_outbound=False),
     ]
     cfg = _make_logistics_config(
-        horizon_days=2.0,
-        round_the_clock=False,
-        close_policy="hard_close",
-        open_sec=9.0 * 3600,
-        close_sec=21.0 * 3600,
         flights=flights,
         unload_mean=120.0,
         scan_mean=60.0,
         shelve_mean=60.0,
     )
+    cfg.staff.employees[0].shifts = [
+        ShiftInterval(9.0 * 3600, 12.0 * 3600),
+        ShiftInterval(14.0 * 3600, 21.0 * 3600),
+    ]
     cfg.arrivals.parcels_per_order_pmf = {2: 1.0}
     env = simpy.Environment()
     tl = TraceLogger(level="full")
@@ -416,23 +397,21 @@ def test_overnight_carryover_dock_and_accepted_snapshot_and_resume() -> None:
         seed=42,
         rep=0,
         trace_logger=tl,
-        order_times=[10.0 * 3600, 11.0 * 3600, 12.0 * 3600],
+        order_times=[9.0 * 3600, 10.0 * 3600, 11.0 * 3600],
     )
 
-    overnight_counts: dict[str, int] = {}
+    gap_counts: dict[str, int] = {}
 
-    def probe_midnight() -> object:
-        yield env.timeout(24.0 * 3600.0)
-        overnight_counts.update(sim.storage.state_counts())
+    def probe_gap() -> object:
+        yield env.timeout(13.5 * 3600.0)
+        gap_counts.update(sim.storage.state_counts())
 
-    env.process(probe_midnight())
-    env.run(until=1.8 * SECONDS_PER_DAY)
+    env.process(probe_gap())
+    env.run(until=SECONDS_PER_DAY)
     metrics = sim.finalize()
 
-    # At midnight (Day 0 -> Day 1), F_LATE:D0 had 3 orders * 2 parcels = 6 slots,
-    # partially received/shelved before 21:00 hard_close, leaving dock backlog overnight.
-    assert overnight_counts.get("AT_DOCK", 0) + overnight_counts.get("ACCEPTED", 0) > 0
-    assert sim.scheduler.shipments_by_id["F_LATE:D0"].state == "PROCESSED"
+    assert gap_counts.get("AT_DOCK", 0) == 6  # 3 orders, 2 parcels each.
+    assert sim.scheduler.shipments_by_id["F_GAP:D0"].state == "PROCESSED"
     for oid in ("1", "2", "3"):
         assert sim.storage.orders[oid].state == "SHELVED"
     assert metrics["conservation_ok"] is True
@@ -450,7 +429,7 @@ def test_block_overflow_no_staff_deadlock_and_resumes_on_space_freed() -> None:
     ]
     cfg = _make_logistics_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         flights=flights,
         overflow_policy="BLOCK",
         k_s=2,
@@ -517,7 +496,7 @@ def test_partial_and_overflow_zone_policies_and_delayed_flight() -> None:
     # Test PARTIAL with K_s=2 and 3 parcels + delay=300s
     cfg_partial = _make_logistics_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         flights=flights,
         outbound_arrival_sec=20.0 * 3600,
         overflow_policy="PARTIAL",
@@ -551,7 +530,7 @@ def test_partial_and_overflow_zone_policies_and_delayed_flight() -> None:
     # Test OVERFLOW_ZONE with K_s=2 and 3 parcels
     cfg_ovf = _make_logistics_config(
         horizon_days=1.0,
-        round_the_clock=True,
+        shift=ShiftInterval(0.0, SECONDS_PER_DAY),
         flights=flights,
         overflow_policy="OVERFLOW_ZONE",
         k_s=2,

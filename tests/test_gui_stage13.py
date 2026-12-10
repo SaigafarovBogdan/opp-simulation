@@ -35,11 +35,8 @@ def _make_fast_gui_config(
     cfg.general.mode = mode
     cfg.general.horizon_days = horizon_days
     cfg.general.warmup_days = 0.0
-    cfg.general.round_the_clock = False
-    cfg.general.open_sec = 9.0 * SECONDS_PER_HOUR
-    cfg.general.close_sec = 21.0 * SECONDS_PER_HOUR
-
-    cfg.arrivals.breaks_sec = [cfg.general.open_sec, cfg.general.close_sec]
+    shift = ShiftInterval()
+    cfg.arrivals.breaks_sec = [shift.start_sec, shift.end_sec]
     cfg.arrivals.rates_visit_per_sec = [10.0 / SECONDS_PER_HOUR]
     cfg.arrivals.rates_order_per_sec = [10.0 / SECONDS_PER_HOUR]
     cfg.arrivals.weekday_mults = [1.0]
@@ -53,12 +50,7 @@ def _make_fast_gui_config(
         EmployeeConfig(
             emp_id="E1",
             name="Emp 1",
-            shifts=[
-                ShiftInterval(
-                    start_sec=cfg.general.open_sec,
-                    end_sec=cfg.general.close_sec,
-                )
-            ],
+            shifts=[shift],
         )
     ]
     return cfg
@@ -140,7 +132,7 @@ def test_short_experiments_sync_and_background_run_with_plots() -> None:
                 EmployeeConfig(
                     emp_id="E2",
                     name="Emp 2",
-                    shifts=[ShiftInterval(cfg_alt.general.open_sec, cfg_alt.general.close_sec)],
+                    shifts=[ShiftInterval()],
                 )
             )
             out_crn = panel.run_experiment_sync(

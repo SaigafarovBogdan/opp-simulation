@@ -8,6 +8,7 @@ import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
 
+from pvzsim.gui.widgets._layout import wrap_label
 from pvzsim.model.config import StaffConfig
 
 DISPATCH_POLICIES: tuple[str, ...] = (
@@ -103,31 +104,33 @@ class PriorityTable(ttk.Frame):
         self.policy_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_policy_changed())
 
         ttk.Label(policy_frame, text="aging_alpha (1/сек):").grid(
-            row=0, column=2, sticky="w", padx=(0, 6)
+            row=1, column=0, sticky="w", padx=(0, 6), pady=(4, 0)
         )
         self.alpha_entry = ttk.Entry(policy_frame, textvariable=self.aging_alpha_var, width=10)
-        self.alpha_entry.grid(row=0, column=3, sticky="w", padx=(0, 8))
+        self.alpha_entry.grid(row=1, column=1, sticky="w", pady=(4, 0))
         self.alpha_entry.bind("<Return>", lambda _e: self._commit_changes())
         self.alpha_entry.bind("<FocusOut>", lambda _e: self._commit_changes())
 
         ttk.Button(policy_frame, text="Применить", command=self._commit_changes).grid(
-            row=0, column=4, sticky="e"
+            row=1, column=2, sticky="e", pady=(4, 0)
         )
 
-        ttk.Label(
+        policy_hint = ttk.Label(
             policy_frame,
             textvariable=self.policy_hint_var,
             foreground="#374151",
-            wraplength=520,
-        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
+            wraplength=400,
+        )
+        policy_hint.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        wrap_label(policy_hint)
 
         # Class 0..5 priorities table
         table_frame = ttk.LabelFrame(
             self, text="Классы задач 0..5 (меньше значение = выше приоритет)", padding=4
         )
         table_frame.grid(row=1, column=0, sticky="ew", pady=(0, 4))
-        table_frame.columnconfigure(1, weight=1)
-        table_frame.columnconfigure(2, weight=1)
+        table_frame.columnconfigure(1, weight=1, uniform="details")
+        table_frame.columnconfigure(2, weight=1, uniform="details")
 
         ttk.Label(table_frame, text="Класс", font=("TkDefaultFont", 9, "bold")).grid(
             row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 4)
@@ -149,12 +152,12 @@ class PriorityTable(ttk.Frame):
             ttk.Label(table_frame, text=str(cls_id), width=5, anchor="center").grid(
                 row=row, column=0, sticky="w", padx=(0, 8), pady=2
             )
-            ttk.Label(table_frame, text=title).grid(
-                row=row, column=1, sticky="w", padx=(0, 8), pady=2
-            )
-            ttk.Label(table_frame, text=note, foreground="#4b5563").grid(
-                row=row, column=2, sticky="w", padx=(0, 8), pady=2
-            )
+            task_label = ttk.Label(table_frame, text=title, wraplength=180)
+            task_label.grid(row=row, column=1, sticky="ew", padx=(0, 8), pady=2)
+            wrap_label(task_label)
+            note_label = ttk.Label(table_frame, text=note, foreground="#4b5563", wraplength=180)
+            note_label.grid(row=row, column=2, sticky="ew", padx=(0, 8), pady=2)
+            wrap_label(note_label)
             sb = ttk.Spinbox(
                 table_frame,
                 from_=0,
@@ -171,12 +174,12 @@ class PriorityTable(ttk.Frame):
         footer = ttk.Frame(self)
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
-        ttk.Label(footer, textvariable=self.error_var, foreground="#b00020", wraplength=440).grid(
-            row=0, column=0, sticky="w"
-        )
         ttk.Button(footer, text="Сбросить 0..5", command=self._reset_defaults).grid(
-            row=0, column=1, sticky="e"
+            row=0, column=0, sticky="e"
         )
+        error = ttk.Label(footer, textvariable=self.error_var, foreground="#b00020", wraplength=400)
+        error.grid(row=1, column=0, sticky="ew")
+        wrap_label(error)
 
     def _update_policy_hint(self) -> None:
         policy = self.dispatch_policy_var.get()

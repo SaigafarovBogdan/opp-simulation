@@ -156,8 +156,15 @@ class ShiftGantt(ttk.Frame):
         # Top staff options
         top_frame = ttk.LabelFrame(self, text="Параметры персонала и примерки", padding=4)
         top_frame.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        top_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(top_frame, text="Политика перерывов:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        ttk.Label(
+            top_frame,
+            text="ПВЗ открыт в интервалы смен по дням работы сотрудников.",
+            foreground="#475569",
+            wraplength=440,
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
+        ttk.Label(top_frame, text="Политика перерывов:").grid(row=1, column=0, sticky="w", padx=(0, 4))
         self.break_policy_combo = ttk.Combobox(
             top_frame,
             textvariable=self.break_policy_var,
@@ -165,12 +172,12 @@ class ShiftGantt(ttk.Frame):
             state="readonly",
             width=12,
         )
-        self.break_policy_combo.grid(row=0, column=1, sticky="w", padx=(0, 10))
+        self.break_policy_combo.grid(row=1, column=1, sticky="w", padx=(0, 10))
         self.break_policy_combo.bind("<<ComboboxSelected>>", lambda _e: self._commit_changes())
 
-        ttk.Label(top_frame, text="Кабинок (c_fitting):").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        ttk.Label(top_frame, text="Кабинок (c_fitting):").grid(row=1, column=2, sticky="w", padx=(0, 4))
         self.c_fitting_entry = ttk.Entry(top_frame, textvariable=self.c_fitting_var, width=6)
-        self.c_fitting_entry.grid(row=0, column=3, sticky="w", padx=(0, 10))
+        self.c_fitting_entry.grid(row=1, column=3, sticky="w")
 
         self.lock_chk = ttk.Checkbutton(
             top_frame,
@@ -178,14 +185,13 @@ class ShiftGantt(ttk.Frame):
             variable=self.lock_fitting_var,
             command=self._commit_changes,
         )
-        self.lock_chk.grid(row=0, column=4, sticky="w", padx=(0, 10))
+        self.lock_chk.grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         ttk.Button(top_frame, text="Применить", command=self._commit_changes).grid(
-            row=0, column=5, sticky="e"
+            row=2, column=3, sticky="e", pady=(4, 0)
         )
-        top_frame.columnconfigure(4, weight=1)
 
-        # Middle split: Employees (left) and Shifts (right)
+        # Middle split: Employees and Shifts, stacked when space is limited.
         mid_frame = ttk.Frame(self)
         mid_frame.grid(row=1, column=0, sticky="ew", pady=(0, 4))
         mid_frame.columnconfigure(0, weight=1)
@@ -193,7 +199,7 @@ class ShiftGantt(ttk.Frame):
 
         # Employees pane
         emp_box = ttk.LabelFrame(mid_frame, text="Сотрудники", padding=4)
-        emp_box.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        emp_box.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         emp_box.columnconfigure(0, weight=1)
 
         self.emp_tree = ttk.Treeview(
@@ -211,11 +217,14 @@ class ShiftGantt(ttk.Frame):
         self.emp_tree.column("name", width=110, anchor="w")
         self.emp_tree.column("weekdays", width=85, anchor="center")
         self.emp_tree.column("shifts", width=45, anchor="center")
-        self.emp_tree.grid(row=0, column=0, columnspan=4, sticky="ew")
+        self.emp_tree.grid(row=0, column=0, sticky="ew")
+        emp_vbar = ttk.Scrollbar(emp_box, orient="vertical", command=self.emp_tree.yview)
+        emp_vbar.grid(row=0, column=1, sticky="ns")
+        self.emp_tree.configure(yscrollcommand=emp_vbar.set)
         self.emp_tree.bind("<<TreeviewSelect>>", self._on_emp_select)
 
         emp_fields = ttk.Frame(emp_box, padding=(0, 4, 0, 0))
-        emp_fields.grid(row=1, column=0, columnspan=4, sticky="ew")
+        emp_fields.grid(row=1, column=0, columnspan=2, sticky="ew")
         emp_fields.columnconfigure(1, weight=1)
         emp_fields.columnconfigure(3, weight=1)
         emp_fields.columnconfigure(5, weight=1)
@@ -234,7 +243,7 @@ class ShiftGantt(ttk.Frame):
         )
 
         emp_btns = ttk.Frame(emp_box, padding=(0, 4, 0, 0))
-        emp_btns.grid(row=2, column=0, columnspan=4, sticky="ew")
+        emp_btns.grid(row=2, column=0, columnspan=2, sticky="ew")
         ttk.Button(emp_btns, text="Добавить сотрудника", command=self._add_employee).pack(
             side="left", padx=(0, 4)
         )
@@ -247,7 +256,7 @@ class ShiftGantt(ttk.Frame):
 
         # Shifts pane
         shift_box = ttk.LabelFrame(mid_frame, text="Смены выбранного сотрудника (ч)", padding=4)
-        shift_box.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        shift_box.grid(row=1, column=0, columnspan=2, sticky="ew")
         shift_box.columnconfigure(0, weight=1)
 
         self.shift_tree = ttk.Treeview(
@@ -265,11 +274,14 @@ class ShiftGantt(ttk.Frame):
         self.shift_tree.column("start", width=65, anchor="e")
         self.shift_tree.column("end", width=65, anchor="e")
         self.shift_tree.column("brk", width=95, anchor="center")
-        self.shift_tree.grid(row=0, column=0, columnspan=4, sticky="ew")
+        self.shift_tree.grid(row=0, column=0, sticky="ew")
+        shift_vbar = ttk.Scrollbar(shift_box, orient="vertical", command=self.shift_tree.yview)
+        shift_vbar.grid(row=0, column=1, sticky="ns")
+        self.shift_tree.configure(yscrollcommand=shift_vbar.set)
         self.shift_tree.bind("<<TreeviewSelect>>", self._on_shift_select)
 
         sh_fields = ttk.Frame(shift_box, padding=(0, 4, 0, 0))
-        sh_fields.grid(row=1, column=0, columnspan=4, sticky="ew")
+        sh_fields.grid(row=1, column=0, columnspan=2, sticky="ew")
         for col in (1, 3, 5, 7):
             sh_fields.columnconfigure(col, weight=1)
 
@@ -291,7 +303,7 @@ class ShiftGantt(ttk.Frame):
         )
 
         sh_btns = ttk.Frame(shift_box, padding=(0, 4, 0, 0))
-        sh_btns.grid(row=2, column=0, columnspan=4, sticky="ew")
+        sh_btns.grid(row=2, column=0, columnspan=2, sticky="ew")
         ttk.Button(sh_btns, text="Добавить смену", command=self._add_shift).pack(
             side="left", padx=(0, 4)
         )
@@ -299,6 +311,17 @@ class ShiftGantt(ttk.Frame):
             side="left", padx=(0, 4)
         )
         ttk.Button(sh_btns, text="Удалить смену", command=self._delete_shift).pack(side="left")
+
+        def arrange_editors(event: tk.Event[tk.Misc]) -> None:
+            side_by_side = event.width >= emp_box.winfo_reqwidth() + shift_box.winfo_reqwidth() + 8
+            if side_by_side and int(shift_box.grid_info()["column"]) == 0:
+                emp_box.grid_configure(columnspan=1, padx=(0, 4), pady=0, sticky="nsew")
+                shift_box.grid_configure(row=0, column=1, columnspan=1, padx=(4, 0), sticky="nsew")
+            elif not side_by_side and int(shift_box.grid_info()["column"]) == 1:
+                emp_box.grid_configure(columnspan=2, padx=0, pady=(0, 4), sticky="ew")
+                shift_box.grid_configure(row=1, column=0, columnspan=2, padx=0, sticky="ew")
+
+        mid_frame.bind("<Configure>", arrange_editors)
 
         # Summary & Error
         status_frame = ttk.Frame(self)
@@ -308,11 +331,11 @@ class ShiftGantt(ttk.Frame):
             status_frame, textvariable=self.staff_hours_var, font=("TkDefaultFont", 9, "bold")
         ).grid(row=0, column=0, sticky="w")
         ttk.Label(
-            status_frame, textvariable=self.error_var, foreground="#b00020", wraplength=600
+            status_frame, textvariable=self.error_var, foreground="#b00020", wraplength=440
         ).grid(row=1, column=0, sticky="w")
 
         # Visual Gantt chart on tk.Canvas
-        gantt_frame = ttk.LabelFrame(self, text="Диаграмма Ганта смен и перерывов (0..24 ч)", padding=4)
+        gantt_frame = ttk.LabelFrame(self, text="Настроенные смены и перерывы (0..24 ч)", padding=4)
         gantt_frame.grid(row=3, column=0, sticky="nsew")
         gantt_frame.columnconfigure(0, weight=1)
         gantt_frame.rowconfigure(0, weight=1)
@@ -371,6 +394,7 @@ class ShiftGantt(ttk.Frame):
             target = 0 if prev_idx is None or prev_idx >= len(emps) else prev_idx
             self._selected_emp_idx = target
             self.emp_tree.selection_set(str(target))
+            self.emp_tree.see(str(target))
             self._load_employee_inputs(target)
         else:
             self._selected_emp_idx = None
@@ -413,6 +437,7 @@ class ShiftGantt(ttk.Frame):
             target = 0 if prev_sh is None or prev_sh >= len(emp.shifts) else prev_sh
             self._selected_shift_idx = target
             self.shift_tree.selection_set(str(target))
+            self.shift_tree.see(str(target))
             self._load_shift_inputs(emp.shifts[target])
         else:
             self._selected_shift_idx = None
@@ -429,10 +454,9 @@ class ShiftGantt(ttk.Frame):
 
     def _on_emp_select(self, _event: tk.Event[tk.Misc] | None = None) -> None:
         sel = self.emp_tree.selection()
-        if not sel:
-            return
-        self._selected_shift_idx = 0
-        self._load_employee_inputs(int(sel[0]))
+        if sel and int(sel[0]) != self._selected_emp_idx:
+            self._selected_shift_idx = None
+            self._load_employee_inputs(int(sel[0]))
 
     def _on_shift_select(self, _event: tk.Event[tk.Misc] | None = None) -> None:
         if self._selected_emp_idx is None:
@@ -442,7 +466,7 @@ class ShiftGantt(ttk.Frame):
             return
         idx = int(sel[0])
         emp = self._config.staff.employees[self._selected_emp_idx]
-        if 0 <= idx < len(emp.shifts):
+        if idx != self._selected_shift_idx and 0 <= idx < len(emp.shifts):
             self._selected_shift_idx = idx
             self._load_shift_inputs(emp.shifts[idx])
 
@@ -612,6 +636,7 @@ class ShiftGantt(ttk.Frame):
         self.staff_hours_var.set(
             f"Человеко-часы/сут: {hours:.2f} ч | Сотрудников: {n_emps} | Смен: {n_shifts}"
         )
+        self.gantt_canvas.configure(height=max(170, 46 + 18 * n_emps))
         self._draw_gantt()
 
     def _draw_gantt(self) -> None:
@@ -646,23 +671,6 @@ class ShiftGantt(ttk.Frame):
                 fill="#4b5563",
                 font=("TkDefaultFont", 8),
             )
-
-        # PVZ open/close reference lines
-        gen = self._config.general
-        if not gen.round_the_clock:
-            for bound_sec, color, lbl in (
-                (gen.open_sec, "#16a34a", "OPEN"),
-                (gen.close_sec, "#dc2626", "CLOSE"),
-            ):
-                bh = float(bound_sec) / SECONDS_PER_HOUR
-                if 0.0 <= bh <= 24.0:
-                    bx = x_for_hour(bh)
-                    canvas.create_line(
-                        bx, top_pad - 4, bx, top_pad + plot_h, fill=color, dash=(4, 3), width=1.2
-                    )
-                    canvas.create_text(
-                        bx, top_pad - 10, text=lbl, fill=color, font=("TkDefaultFont", 7, "bold")
-                    )
 
         emps = self._config.staff.employees
         if not emps:

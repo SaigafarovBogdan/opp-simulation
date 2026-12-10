@@ -69,33 +69,33 @@ class RateCurveEditor(ttk.Frame):
         # Scalar arrival parameters
         scalars_frame = ttk.LabelFrame(self, text="Параметры потоков", padding=4)
         scalars_frame.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        for col in (1, 3, 5):
+        for col in range(3):
             scalars_frame.columnconfigure(col, weight=1)
 
         ttk.Label(scalars_frame, text="cox_cv:").grid(row=0, column=0, sticky="w", padx=(0, 4))
         self.cox_entry = ttk.Entry(scalars_frame, textvariable=self.cox_cv_var, width=8)
-        self.cox_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        self.cox_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8))
 
         ttk.Label(scalars_frame, text="return_only_share:").grid(
-            row=0, column=2, sticky="w", padx=(0, 4)
+            row=0, column=1, sticky="w", padx=(0, 4)
         )
         self.return_share_entry = ttk.Entry(
             scalars_frame, textvariable=self.return_only_share_var, width=8
         )
-        self.return_share_entry.grid(row=0, column=3, sticky="ew", padx=(0, 8))
+        self.return_share_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8))
 
         ttk.Label(scalars_frame, text="p_early_visit:").grid(
-            row=0, column=4, sticky="w", padx=(0, 4)
+            row=0, column=2, sticky="w", padx=(0, 4)
         )
         self.early_visit_entry = ttk.Entry(
             scalars_frame, textvariable=self.p_early_visit_var, width=8
         )
-        self.early_visit_entry.grid(row=0, column=5, sticky="ew", padx=(0, 8))
+        self.early_visit_entry.grid(row=1, column=2, sticky="ew", padx=(0, 8))
 
         self.apply_scalars_btn = ttk.Button(
             scalars_frame, text="Применить", command=self._commit_changes
         )
-        self.apply_scalars_btn.grid(row=0, column=6, sticky="e")
+        self.apply_scalars_btn.grid(row=1, column=3, sticky="e")
 
         # Interval table + inline row editor
         table_frame = ttk.LabelFrame(self, text="Кусочно-постоянная λ(t) (1/час)", padding=4)

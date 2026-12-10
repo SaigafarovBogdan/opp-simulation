@@ -17,12 +17,12 @@ from pvzsim.model.config import (
     FlightSchedule,
     ScenarioConfig,
 )
+from pvzsim.model.schedule import daily_open_windows
 
 IssueLevel = Literal["error", "warning", "info"]
 
 VALID_ISSUE_LEVELS: frozenset[str] = frozenset({"error", "warning", "info"})
 VALID_MODES: frozenset[str] = frozenset({"endogenous_B", "exogenous_A"})
-VALID_CLOSE_POLICIES: frozenset[str] = frozenset({"serve_queued", "hard_close"})
 VALID_WAIT_POLICIES: frozenset[str] = frozenset({"informed", "uninformed"})
 VALID_PARTIAL_POLICIES: frozenset[str] = frozenset({"split_pickup", "wait_all", "leave_all"})
 VALID_BREAK_POLICIES: frozenset[str] = frozenset({"ignore", "zero_cap"})
@@ -166,15 +166,6 @@ def _validate_general(config: ScenarioConfig, issues: list[ValidationIssue]) -> 
             "general.mode",
             value=gen.mode,
         )
-    if gen.close_policy not in VALID_CLOSE_POLICIES:
-        _add_issue(
-            issues,
-            "error",
-            "GENERAL_INVALID_CLOSE_POLICY",
-            f"Недопустимая политика закрытия {gen.close_policy!r}; ожидается одна из {sorted(VALID_CLOSE_POLICIES)}.",
-            "general.close_policy",
-            value=gen.close_policy,
-        )
     if not _is_finite_number(gen.horizon_days) or float(gen.horizon_days) <= 0.0:
         _add_issue(
             issues,
@@ -218,37 +209,6 @@ def _validate_general(config: ScenarioConfig, issues: list[ValidationIssue]) -> 
             "GENERAL_ZERO_MEASUREMENT_WINDOW",
             "warmup_days равен horizon_days — окно пост-прогревной статистики пустое.",
             "general.warmup_days",
-        )
-
-    open_ok = _is_finite_number(gen.open_sec) and 0.0 <= float(gen.open_sec) <= SECONDS_PER_DAY
-    close_ok = _is_finite_number(gen.close_sec) and 0.0 <= float(gen.close_sec) <= SECONDS_PER_DAY
-    if not open_ok:
-        _add_issue(
-            issues,
-            "error",
-            "GENERAL_OPEN_OUT_OF_RANGE",
-            f"open_sec должен быть в [0, {SECONDS_PER_DAY}], получено {gen.open_sec!r}.",
-            "general.open_sec",
-            value=gen.open_sec,
-        )
-    if not close_ok:
-        _add_issue(
-            issues,
-            "error",
-            "GENERAL_CLOSE_OUT_OF_RANGE",
-            f"close_sec должен быть в [0, {SECONDS_PER_DAY}], получено {gen.close_sec!r}.",
-            "general.close_sec",
-            value=gen.close_sec,
-        )
-    if not gen.round_the_clock and open_ok and close_ok and float(gen.open_sec) >= float(gen.close_sec):
-        _add_issue(
-            issues,
-            "error",
-            "GENERAL_OPEN_AFTER_CLOSE",
-            f"open_sec ({gen.open_sec}) должен быть строго меньше close_sec ({gen.close_sec}).",
-            "general.open_sec",
-            open_sec=gen.open_sec,
-            close_sec=gen.close_sec,
         )
 
 
@@ -867,9 +827,8 @@ def _validate_staff(config: ScenarioConfig, issues: list[ValidationIssue]) -> No
                     start_sec=sh.start_sec,
                     end_sec=sh.end_sec,
                 )
-            else:
-                if emp.weekdays is None or len(emp.weekdays) > 0:
-                    has_positive_shift = True
+            elif _employee_day_weight(emp) > 0.0:
+                has_positive_shift = True
 
             b_start = sh.break_start_sec
             b_end = sh.break_end_sec
@@ -902,7 +861,7 @@ def _validate_staff(config: ScenarioConfig, issues: list[ValidationIssue]) -> No
                         f"staff.employees[{emp_idx}].shifts[{sh_idx}]",
                     )
 
-    if not has_positive_shift and not config.general.round_the_clock:
+    if not has_positive_shift:
         _add_issue(
             issues,
             "error",
@@ -1162,19 +1121,6 @@ def _rate_at_time(
     return 0.0
 
 
-def _operational_window(config: ScenarioConfig) -> tuple[float, float]:
-    gen = config.general
-    if gen.round_the_clock:
-        return 0.0, SECONDS_PER_DAY
-    if (
-        _is_finite_number(gen.open_sec)
-        and _is_finite_number(gen.close_sec)
-        and 0.0 <= float(gen.open_sec) < float(gen.close_sec) <= SECONDS_PER_DAY
-    ):
-        return float(gen.open_sec), float(gen.close_sec)
-    return 0.0, SECONDS_PER_DAY
-
-
 def _employee_day_weight(emp: EmployeeConfig) -> float:
     if emp.weekdays is None:
         return 1.0
@@ -1182,20 +1128,14 @@ def _employee_day_weight(emp: EmployeeConfig) -> float:
     return float(len(valid_days)) / 7.0
 
 
-def _staff_count_at(config: ScenarioConfig, t_mid: float) -> tuple[float, bool]:
-    """Return `(effective_staff_count, is_intentional_break_only)` at `t_mid`."""
-    if config.general.round_the_clock:
-        return float(len(config.staff.employees)), False
-
+def _staff_count_at(config: ScenarioConfig, t_mid: float) -> float:
+    """Return the effective staff count, averaged across weekdays."""
     total = 0.0
-    on_shift_ignoring_break = False
     break_policy = config.staff.break_policy
     for emp in config.staff.employees:
         weight = _employee_day_weight(emp)
         if weight <= 0.0:
             continue
-        active = False
-        in_shift_raw = False
         for sh in emp.shifts:
             if not (_is_finite_number(sh.start_sec) and _is_finite_number(sh.end_sec)):
                 continue
@@ -1204,8 +1144,6 @@ def _staff_count_at(config: ScenarioConfig, t_mid: float) -> tuple[float, bool]:
             if not (0.0 <= s0 < s1 <= SECONDS_PER_DAY):
                 continue
             if s0 <= t_mid < s1:
-                in_shift_raw = True
-                on_shift_ignoring_break = True
                 on_break = False
                 if (
                     break_policy == "zero_cap"
@@ -1219,15 +1157,9 @@ def _staff_count_at(config: ScenarioConfig, t_mid: float) -> tuple[float, bool]:
                     if b0 < b1 and b0 <= t_mid < b1:
                         on_break = True
                 if not on_break:
-                    active = True
+                    total += weight
                     break
-        if active:
-            total += weight
-        elif in_shift_raw and break_policy == "zero_cap":
-            continue
-
-    intentional_break = (total <= 0.0) and on_shift_ignoring_break and (break_policy == "zero_cap")
-    return float(total), intentional_break
+    return total
 
 
 def _compute_flight_batches(
@@ -1281,20 +1213,17 @@ def _compute_flight_batches(
 
 def _resolve_processing_window(
     arrival_sec: float,
-    day_start: float,
-    day_end: float,
-    window_sec: float = FLIGHT_PROCESSING_WINDOW_SEC,
+    open_week: Sequence[Sequence[tuple[float, float]]],
+    day_idx: int,
 ) -> tuple[float, float] | None:
-    if day_end <= day_start:
-        return None
-    if arrival_sec < day_start or arrival_sec >= day_end:
-        w_start = day_start
-    else:
-        w_start = float(arrival_sec)
-    w_end = min(day_end, w_start + window_sec)
-    if w_end <= w_start:
-        return None
-    return w_start, w_end
+    """Estimate when a flight can be processed, rolling into the next shift if closed."""
+    for offset in range(len(open_week) + 1):
+        earliest = arrival_sec if offset == 0 else 0.0
+        for start, end in open_week[(day_idx + offset) % len(open_week)]:
+            w_start = max(start, earliest)
+            if w_start < end:
+                return w_start, min(end, w_start + FLIGHT_PROCESSING_WINDOW_SEC)
+    return None
 
 
 def _compute_customer_work_per_visit(
@@ -1358,6 +1287,8 @@ def _merge_breakpoints(points: Sequence[float], day_start: float, day_end: float
 
 def _build_rho_profile(
     config: ScenarioConfig,
+    open_week: Sequence[Sequence[tuple[float, float]]],
+    visit_mults: Sequence[float],
     eff_means: Mapping[str, float],
     visit_profile_ok: bool,
     order_profile_ok: bool,
@@ -1365,24 +1296,25 @@ def _build_rho_profile(
     mult_mean: float,
     issues: list[ValidationIssue],
 ) -> tuple[list[RhoInterval], float, float, float]:
-    day_start, day_end = _operational_window(config)
-    raw_points: list[float] = []
+    raw_points = [bound for windows in open_week for window in windows for bound in window]
+    if not raw_points:
+        return [], 0.0, 0.0, 0.0
+    day_start, day_end = min(raw_points), max(raw_points)
 
     if visit_profile_ok:
         raw_points.extend(float(b) for b in config.arrivals.breaks_sec)
-    if not config.general.round_the_clock:
-        for emp in config.staff.employees:
-            for sh in emp.shifts:
-                if _is_finite_number(sh.start_sec) and _is_finite_number(sh.end_sec):
-                    raw_points.extend((float(sh.start_sec), float(sh.end_sec)))
-                if (
-                    config.staff.break_policy == "zero_cap"
-                    and sh.break_start_sec is not None
-                    and sh.break_end_sec is not None
-                    and _is_finite_number(sh.break_start_sec)
-                    and _is_finite_number(sh.break_end_sec)
-                ):
-                    raw_points.extend((float(sh.break_start_sec), float(sh.break_end_sec)))
+    for emp in config.staff.employees:
+        if _employee_day_weight(emp) == 0.0:
+            continue
+        for sh in emp.shifts:
+            if _is_finite_number(sh.start_sec) and _is_finite_number(sh.end_sec):
+                raw_points.extend((float(sh.start_sec), float(sh.end_sec)))
+            if (
+                config.staff.break_policy == "zero_cap"
+                and _is_finite_number(sh.break_start_sec)
+                and _is_finite_number(sh.break_end_sec)
+            ):
+                raw_points.extend((float(sh.break_start_sec), float(sh.break_end_sec)))
 
     logistics_windows: list[tuple[float, float, float]] = []
     batches = _compute_flight_batches(config, order_profile_ok, e_parcels_per_order, mult_mean)
@@ -1391,16 +1323,19 @@ def _build_rho_profile(
     e_shelve = eff_means.get("shelve", 0.0)
     e_outbound = eff_means.get("outbound_prep", 0.0)
 
+    def add_logistics_work(arrival_sec: float, work_sec: float) -> None:
+        for day_idx in range(len(open_week)):
+            win = _resolve_processing_window(arrival_sec, open_week, day_idx)
+            if win is not None:
+                w0, w1 = win
+                logistics_windows.append((w0, w1, work_sec / ((w1 - w0) * len(open_week))))
+                raw_points.extend((w0, w1))
+
     for fl, batch_parcels in batches:
         if batch_parcels <= 0.0:
             continue
-        win = _resolve_processing_window(float(fl.arrival_sec), day_start, day_end)
-        if win is None:
-            continue
-        w0, w1 = win
         work_sec = e_unload + batch_parcels * (e_scan + e_shelve)
-        logistics_windows.append((w0, w1, work_sec / (w1 - w0)))
-        raw_points.extend((w0, w1))
+        add_logistics_work(float(fl.arrival_sec), work_sec)
 
     daily_orders_raw = (
         mult_mean * _integral_on_interval(config.arrivals.breaks_sec, config.arrivals.rates_order_per_sec, 0.0, SECONDS_PER_DAY)
@@ -1417,27 +1352,13 @@ def _build_rho_profile(
                 if all(abs(t_ob - existing) > 1e-6 for existing in outbound_times):
                     outbound_times.append(t_ob)
         for t_ob in outbound_times:
-            win = _resolve_processing_window(t_ob, day_start, day_end)
-            if win is not None:
-                w0, w1 = win
-                logistics_windows.append((w0, w1, e_outbound / (w1 - w0)))
-                raw_points.extend((w0, w1))
+            add_logistics_work(t_ob, e_outbound)
 
     breaks = _merge_breakpoints(raw_points, day_start, day_end)
     work_per_visit, _ = _compute_customer_work_per_visit(config, eff_means)
 
     rho_profile: list[RhoInterval] = []
-    uncovered_windows: list[tuple[float, float]] = []
-    has_any_staff_schedule = bool(config.staff.employees) and (
-        config.general.round_the_clock
-        or any(
-            _is_finite_number(sh.start_sec)
-            and _is_finite_number(sh.end_sec)
-            and 0.0 <= float(sh.start_sec) < float(sh.end_sec) <= SECONDS_PER_DAY
-            for emp in config.staff.employees
-            for sh in emp.shifts
-        )
-    )
+    open_duration = 0.0
 
     for idx in range(len(breaks) - 1):
         t0 = breaks[idx]
@@ -1445,12 +1366,18 @@ def _build_rho_profile(
         if t1 - t0 <= 1e-6:
             continue
         t_mid = 0.5 * (t0 + t1)
-        staff_cnt, intentional_break = _staff_count_at(config, t_mid)
-        if staff_cnt <= 0.0 and not intentional_break and has_any_staff_schedule and not config.general.round_the_clock:
-            uncovered_windows.append((t0, t1))
+        open_mults = [
+            mult for mult, windows in zip(visit_mults, open_week)
+            if any(start <= t_mid < end for start, end in windows)
+        ]
+        if not open_mults:
+            rho_profile.append(RhoInterval(t0, t1, 0.0, 0.0, 0.0, 0.0))
+            continue
+        open_duration += t1 - t0
+        staff_cnt = _staff_count_at(config, t_mid)
 
         if visit_profile_ok:
-            lambda_v = mult_mean * _rate_at_time(
+            lambda_v = (sum(open_mults) / len(open_week)) * _rate_at_time(
                 config.arrivals.breaks_sec, config.arrivals.rates_visit_per_sec, t_mid
             )
         else:
@@ -1481,32 +1408,12 @@ def _build_rho_profile(
             )
         )
 
-    if uncovered_windows and config.staff.break_policy != "zero_cap":
-        _add_issue(
-            issues,
-            "warning",
-            "STAFF_ZERO_COVERAGE",
-            "В рабочие часы ПВЗ есть интервалы без персонала (c(t) == 0).",
-            "staff.employees",
-            uncovered_intervals=[(round(a, 1), round(b, 1)) for a, b in uncovered_windows],
-        )
-    elif uncovered_windows and config.staff.break_policy == "zero_cap":
-        _add_issue(
-            issues,
-            "warning",
-            "STAFF_ZERO_COVERAGE",
-            "В рабочие часы ПВЗ (вне перерывов) есть интервалы с c(t) == 0.",
-            "staff.employees",
-            uncovered_intervals=[(round(a, 1), round(b, 1)) for a, b in uncovered_windows],
-        )
-
-    total_dur = sum(iv.duration_sec for iv in rho_profile)
     sustained_overload_sec = sum(iv.duration_sec for iv in rho_profile if iv.rho > 1.0)
     rho_max = max((iv.rho for iv in rho_profile), default=0.0)
     if any(math.isinf(iv.rho) and iv.duration_sec > 0.0 for iv in rho_profile):
         rho_mean = math.inf
-    elif total_dur > 0.0:
-        rho_mean = sum(iv.rho * iv.duration_sec for iv in rho_profile) / total_dur
+    elif open_duration > 0.0:
+        rho_mean = sum(iv.rho * iv.duration_sec for iv in rho_profile) / open_duration
     else:
         rho_mean = 0.0
 
@@ -1547,6 +1454,8 @@ def _build_rho_profile(
 
 def _evaluate_flow_balance_a1(
     config: ScenarioConfig,
+    open_week: Sequence[Sequence[tuple[float, float]]],
+    visit_mults: Sequence[float],
     eff_means: Mapping[str, float],
     rho_profile: Sequence[RhoInterval],
     visit_profile_ok: bool,
@@ -1556,9 +1465,13 @@ def _evaluate_flow_balance_a1(
     issues: list[ValidationIssue],
 ) -> FlowBalanceSummary:
     daily_visits = (
-        mult_mean * _integral_on_interval(
-            config.arrivals.breaks_sec, config.arrivals.rates_visit_per_sec, 0.0, SECONDS_PER_DAY
-        )
+        sum(
+            mult * _integral_on_interval(
+                config.arrivals.breaks_sec, config.arrivals.rates_visit_per_sec, start, end
+            )
+            for mult, windows in zip(visit_mults, open_week)
+            for start, end in windows
+        ) / len(open_week)
         if visit_profile_ok
         else 0.0
     )
@@ -1714,12 +1627,19 @@ def validate_config(config: ScenarioConfig) -> ValidationResult:
     e_parcels_per_order = _expected_pmf_value(
         config.arrivals.parcels_per_order_pmf, parcels_pmf_ok, default=1.0
     )
-    mult_mean = _mean_multiplier(config.arrivals.weekday_mults, mults_ok) * _mean_multiplier(
-        config.arrivals.promo_mults, mults_ok
+    promo_mean = _mean_multiplier(config.arrivals.promo_mults, mults_ok)
+    mult_mean = _mean_multiplier(config.arrivals.weekday_mults, mults_ok) * promo_mean
+    open_week = [daily_open_windows(config.staff, day_idx) for day_idx in range(7)]
+    visit_mults = (
+        [float(mult) * promo_mean for mult in config.arrivals.weekday_mults]
+        if mults_ok and len(config.arrivals.weekday_mults) == len(open_week)
+        else [mult_mean] * len(open_week)
     )
 
     rho_profile, rho_mean, rho_max, sustained_overload_sec = _build_rho_profile(
         config,
+        open_week,
+        visit_mults,
         eff_means=eff_means,
         visit_profile_ok=visit_profile_ok,
         order_profile_ok=order_profile_ok,
@@ -1730,6 +1650,8 @@ def validate_config(config: ScenarioConfig) -> ValidationResult:
 
     flow_balance = _evaluate_flow_balance_a1(
         config,
+        open_week,
+        visit_mults,
         eff_means=eff_means,
         rho_profile=rho_profile,
         visit_profile_ok=visit_profile_ok,

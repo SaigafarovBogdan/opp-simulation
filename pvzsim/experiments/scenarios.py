@@ -23,6 +23,7 @@ from pvzsim.model.config import (
     ScenarioConfig,
     ShiftInterval,
 )
+from pvzsim.model.schedule import daily_open_windows
 
 VALID_NOTIFY_AT: frozenset[str] = frozenset({"scan", "shelve"})
 VALID_DISPATCH_POLICIES: frozenset[str] = frozenset(
@@ -45,46 +46,14 @@ def scenario_baseline() -> ScenarioConfig:
 def scenario_single_staff() -> ScenarioConfig:
     """Single employee covering the entire operating day (c=1, 09:00-21:00)."""
     cfg = _base_ozon_copy("single_staff")
-    cfg.staff.employees = [
-        EmployeeConfig(
-            emp_id="E1",
-            name="Оператор 1",
-            shifts=[
-                ShiftInterval(
-                    start_sec=cfg.general.open_sec,
-                    end_sec=cfg.general.close_sec,
-                )
-            ],
-        )
-    ]
+    cfg.staff.employees = cfg.staff.employees[:1]
     return cfg
 
 
 def scenario_two_staff_full_day() -> ScenarioConfig:
     """Two employees covering the entire operating day (c=2, 09:00-21:00)."""
     cfg = _base_ozon_copy("two_staff_full_day")
-    cfg.staff.employees = [
-        EmployeeConfig(
-            emp_id="E1",
-            name="Оператор 1",
-            shifts=[
-                ShiftInterval(
-                    start_sec=cfg.general.open_sec,
-                    end_sec=cfg.general.close_sec,
-                )
-            ],
-        ),
-        EmployeeConfig(
-            emp_id="E2",
-            name="Оператор 2",
-            shifts=[
-                ShiftInterval(
-                    start_sec=cfg.general.open_sec,
-                    end_sec=cfg.general.close_sec,
-                )
-            ],
-        ),
-    ]
+    cfg.staff.employees[1].shifts = copy.deepcopy(cfg.staff.employees[0].shifts)
     return cfg
 
 
@@ -169,21 +138,7 @@ def scenario_flight_delay_3h(delay_sec: float = 10800.0) -> ScenarioConfig:
 def scenario_staff_absence() -> ScenarioConfig:
     """Stress scenario: evening reinforcement employee E2 is absent, only E1 works."""
     cfg = _base_ozon_copy("staff_absence")
-    remaining = [emp for emp in cfg.staff.employees if emp.emp_id != "E2"]
-    if not remaining:
-        remaining = [
-            EmployeeConfig(
-                emp_id="E1",
-                name="Оператор 1",
-                shifts=[
-                    ShiftInterval(
-                        start_sec=cfg.general.open_sec,
-                        end_sec=cfg.general.close_sec,
-                    )
-                ],
-            )
-        ]
-    cfg.staff.employees = remaining
+    cfg.staff.employees = [emp for emp in cfg.staff.employees if emp.emp_id != "E2"]
     return cfg
 
 
@@ -275,9 +230,6 @@ def compute_daily_staff_hours(config: ScenarioConfig) -> float:
     if not isinstance(config, ScenarioConfig):
         raise TypeError(f"config must be ScenarioConfig, got {type(config).__name__}")
 
-    if config.general.round_the_clock:
-        return 24.0 * float(len(config.staff.employees))
-
     total_sec = 0.0
     break_policy = config.staff.break_policy
     for emp in config.staff.employees:
@@ -320,83 +272,61 @@ def compute_daily_staff_hours(config: ScenarioConfig) -> float:
 def generate_candidate_shift_configs(
     base_config: ScenarioConfig | None = None,
 ) -> list[ScenarioConfig]:
-    """Generate a progression of staffing shift schemes from ``c=1`` to ``c=2`` full day."""
+    """Generate one- and two-operator schemes without changing opening hours."""
     base = ScenarioConfig.default_ozon() if base_config is None else base_config
-    open_sec = float(base.general.open_sec)
-    close_sec = float(base.general.close_sec)
+    open_week = [daily_open_windows(base.staff, day_idx) for day_idx in range(7)]
+    if not any(open_week):
+        return []
 
-    def _make_cfg(name: str, employees: list[EmployeeConfig]) -> ScenarioConfig:
+    def _employees(number: int, week: Sequence[Sequence[tuple[float, float]]]) -> list[EmployeeConfig]:
+        # An employee's shift pattern is shared by every assigned weekday.
+        patterns: dict[tuple[tuple[float, float], ...], list[int]] = {}
+        for day_idx, windows in enumerate(week):
+            if windows:
+                patterns.setdefault(tuple(windows), []).append(day_idx)
+        return [
+            EmployeeConfig(
+                emp_id=f"E{number}" if len(patterns) == 1 else f"E{number}_{i + 1}",
+                name=f"Оператор {number}",
+                shifts=[ShiftInterval(start_sec=start, end_sec=end) for start, end in windows],
+                weekdays=None if len(days) == 7 else days,
+            )
+            for i, (windows, days) in enumerate(patterns.items())
+        ]
+
+    def _make_cfg(name: str, extra_week: Sequence[Sequence[tuple[float, float]]] = ()) -> ScenarioConfig:
         cfg = copy.deepcopy(base)
         cfg.name = name
-        cfg.staff.employees = employees
+        cfg.staff.employees = _employees(1, open_week) + _employees(2, extra_week)
         return cfg
 
-    def _full_day_emp(emp_id: str, label: str) -> EmployeeConfig:
-        return EmployeeConfig(
-            emp_id=emp_id,
-            name=label,
-            shifts=[ShiftInterval(start_sec=open_sec, end_sec=close_sec)],
-        )
+    def _clip(windows: Sequence[tuple[float, float]], lo: float, hi: float) -> list[tuple[float, float]]:
+        return [(max(start, lo), min(end, hi)) for start, end in windows if max(start, lo) < min(end, hi)]
 
-    def _evening_interval(hours: float) -> ShiftInterval:
-        dur = hours * SECONDS_PER_HOUR
-        start = max(open_sec, close_sec - dur)
-        return ShiftInterval(start_sec=start, end_sec=close_sec)
+    def _evening(windows: Sequence[tuple[float, float]], hours: int) -> list[tuple[float, float]]:
+        if not windows:
+            return []
+        end = windows[-1][1]
+        return _clip(windows, end - hours * SECONDS_PER_HOUR, end)
 
-    candidates: list[ScenarioConfig] = [
-        _make_cfg("shift_c1_full_day", [_full_day_emp("E1", "Оператор 1")]),
-        _make_cfg(
-            "shift_1_plus_evening_4h",
-            [
-                _full_day_emp("E1", "Оператор 1"),
-                EmployeeConfig(emp_id="E2", name="Оператор 2", shifts=[_evening_interval(4.0)]),
-            ],
-        ),
-        _make_cfg(
-            "shift_1_plus_evening_5h",
-            [
-                _full_day_emp("E1", "Оператор 1"),
-                EmployeeConfig(emp_id="E2", name="Оператор 2", shifts=[_evening_interval(5.0)]),
-            ],
-        ),
-        _make_cfg(
-            "shift_1_plus_evening_6h",
-            [
-                _full_day_emp("E1", "Оператор 1"),
-                EmployeeConfig(emp_id="E2", name="Оператор 2", shifts=[_evening_interval(6.0)]),
-            ],
-        ),
-    ]
+    candidates = [_make_cfg("shift_c1_full_day")]
+    for hours in (4, 5, 6):
+        extra_week = [_evening(windows, hours) for windows in open_week]
+        candidates.append(_make_cfg(f"shift_1_plus_evening_{hours}h", extra_week))
 
     # Split reinforcement: morning/day flight + evening peak (e.g. 10:00-13:00 and 16:00-21:00)
-    morning_start = min(close_sec, max(open_sec, 10.0 * SECONDS_PER_HOUR))
-    morning_end = min(close_sec, max(morning_start, 13.0 * SECONDS_PER_HOUR))
-    eve_start = max(open_sec, close_sec - 5.0 * SECONDS_PER_HOUR)
-    split_shifts: list[ShiftInterval] = []
-    if morning_end > morning_start and morning_end <= eve_start:
-        split_shifts.append(ShiftInterval(start_sec=morning_start, end_sec=morning_end))
-    if close_sec > eve_start:
-        split_shifts.append(ShiftInterval(start_sec=eve_start, end_sec=close_sec))
-    if split_shifts:
-        candidates.append(
-            _make_cfg(
-                "shift_1_plus_day_and_evening",
-                [
-                    _full_day_emp("E1", "Оператор 1"),
-                    EmployeeConfig(emp_id="E2", name="Оператор 2", shifts=split_shifts),
-                ],
-            )
+    split_week = []
+    for windows in open_week:
+        evening = _evening(windows, 5)
+        morning = (
+            _clip(windows, 10.0 * SECONDS_PER_HOUR, min(13.0 * SECONDS_PER_HOUR, evening[0][0]))
+            if evening
+            else []
         )
+        split_week.append(morning + evening)
+    candidates.append(_make_cfg("shift_1_plus_day_and_evening", split_week))
 
-    candidates.append(
-        _make_cfg(
-            "shift_c2_full_day",
-            [
-                _full_day_emp("E1", "Оператор 1"),
-                _full_day_emp("E2", "Оператор 2"),
-            ],
-        )
-    )
+    candidates.append(_make_cfg("shift_c2_full_day", open_week))
     return candidates
 
 

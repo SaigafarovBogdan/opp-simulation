@@ -289,7 +289,7 @@ def _default_order_rates_per_sec() -> list[float]:
 
 @dataclass
 class GeneralConfig:
-    """General simulation horizon, operating hours, and mode settings."""
+    """General simulation horizon and mode settings."""
 
     mode: str = field(
         default="endogenous_B",
@@ -318,65 +318,12 @@ class GeneralConfig:
             description="Число начальных дней, исключаемых из стационарных KPI.",
         ),
     )
-    close_policy: str = field(
-        default="serve_queued",
-        metadata=field_meta(
-            "Политика закрытия",
-            "enum",
-            choices=("serve_queued", "hard_close"),
-            description="Поведение для клиентов в очереди при наступлении CLOSE.",
-        ),
-    )
-    open_sec: float = field(
-        default=9.0 * SECONDS_PER_HOUR,
-        metadata=field_meta(
-            "Время открытия",
-            "sec",
-            min_val=0.0,
-            max_val=SECONDS_PER_DAY,
-            display_unit="hour",
-            description="Начало рабочего дня ПВЗ от полуночи.",
-        ),
-    )
-    close_sec: float = field(
-        default=21.0 * SECONDS_PER_HOUR,
-        metadata=field_meta(
-            "Время закрытия",
-            "sec",
-            min_val=0.0,
-            max_val=SECONDS_PER_DAY,
-            display_unit="hour",
-            description="Конец рабочего дня ПВЗ от полуночи.",
-        ),
-    )
-    round_the_clock: bool = field(
-        default=False,
-        metadata=field_meta(
-            "Круглосуточный режим",
-            "bool",
-            description="Отключает ночное закрытие OPEN/CLOSE (для аналитических эталонов).",
-        ),
-    )
 
     def to_dict(self, *, external_units: bool = False) -> dict[str, Any]:
-        if external_units:
-            return {
-                "mode": self.mode,
-                "horizon_days": float(self.horizon_days),
-                "warmup_days": float(self.warmup_days),
-                "close_policy": self.close_policy,
-                "open_hour": float(self.open_sec) / SECONDS_PER_HOUR,
-                "close_hour": float(self.close_sec) / SECONDS_PER_HOUR,
-                "round_the_clock": bool(self.round_the_clock),
-            }
         return {
             "mode": self.mode,
             "horizon_days": float(self.horizon_days),
             "warmup_days": float(self.warmup_days),
-            "close_policy": self.close_policy,
-            "open_sec": float(self.open_sec),
-            "close_sec": float(self.close_sec),
-            "round_the_clock": bool(self.round_the_clock),
         }
 
     @classmethod
@@ -386,14 +333,6 @@ class GeneralConfig:
             mode=str(data.get("mode", defaults.mode)),
             horizon_days=float(data.get("horizon_days", defaults.horizon_days)),
             warmup_days=float(data.get("warmup_days", defaults.warmup_days)),
-            close_policy=str(data.get("close_policy", defaults.close_policy)),
-            open_sec=_pick_time_sec(
-                data, "open_sec", hour_key="open_hour", default=defaults.open_sec
-            ),
-            close_sec=_pick_time_sec(
-                data, "close_sec", hour_key="close_hour", default=defaults.close_sec
-            ),
-            round_the_clock=bool(data.get("round_the_clock", defaults.round_the_clock)),
         )
 
 
@@ -1178,7 +1117,7 @@ class ScenarioConfig:
     )
     general: GeneralConfig = field(
         default_factory=GeneralConfig,
-        metadata=field_meta("Общие настройки", "section", description="Режим, горизонт и часы работы."),
+        metadata=field_meta("Общие настройки", "section", description="Режим и горизонт симуляции."),
     )
     arrivals: ArrivalsConfig = field(
         default_factory=ArrivalsConfig,

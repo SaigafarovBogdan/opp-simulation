@@ -24,6 +24,7 @@ from pvzsim.model.config import (
     ShiftInterval,
     StaffConfig,
 )
+from pvzsim.model.schedule import daily_open_windows
 
 
 def _iter_dataclass_classes() -> list[type]:
@@ -49,10 +50,7 @@ def test_default_ozon_preset_values() -> None:
     assert cfg.general.mode == "endogenous_B"
     assert cfg.general.horizon_days == 7.0
     assert cfg.general.warmup_days == 2.0
-    assert cfg.general.close_policy == "serve_queued"
-    assert cfg.general.open_sec == pytest.approx(9.0 * SECONDS_PER_HOUR)
-    assert cfg.general.close_sec == pytest.approx(21.0 * SECONDS_PER_HOUR)
-    assert cfg.general.round_the_clock is False
+    assert daily_open_windows(cfg.staff, 0) == [(9.0 * SECONDS_PER_HOUR, 21.0 * SECONDS_PER_HOUR)]
 
     # Arrivals: 12 hourly bins 09:00..21:00 summing to ~165 visits/day; E[n] = 1.3 parcels/order
     assert len(cfg.arrivals.breaks_sec) == 13
@@ -112,7 +110,7 @@ def test_all_config_fields_have_gui_metadata() -> None:
     # Spot-check enum choices metadata for auto-inspector dropdowns
     gen_fields = {f.name: f.metadata for f in fields(GeneralConfig)}
     assert gen_fields["mode"]["choices"] == ("endogenous_B", "exogenous_A")
-    assert gen_fields["close_policy"]["choices"] == ("serve_queued", "hard_close")
+    assert set(gen_fields) == {"mode", "horizon_days", "warmup_days"}
 
     staff_fields = {f.name: f.metadata for f in fields(StaffConfig)}
     assert staff_fields["dispatch_policy"]["choices"] == (
@@ -129,8 +127,8 @@ def test_all_config_fields_have_gui_metadata() -> None:
 def test_json_roundtrip_external_units_and_file_io(tmp_path: Path) -> None:
     cfg = ScenarioConfig.default_ozon()
     cfg.name = "roundtrip_ozon"
-    cfg.general.open_sec = 8.5 * SECONDS_PER_HOUR
-    cfg.general.close_sec = 21.5 * SECONDS_PER_HOUR
+    cfg.staff.employees[0].shifts[0].start_sec = 8.5 * SECONDS_PER_HOUR
+    cfg.staff.employees[0].shifts[0].end_sec = 21.5 * SECONDS_PER_HOUR
     cfg.customer.eta_max_wait_sec = 45.0 * SECONDS_PER_MINUTE
     cfg.staff.employees[0].shifts[0].break_start_sec = 13.5 * SECONDS_PER_HOUR
     cfg.staff.employees[0].shifts[0].break_end_sec = 14.0 * SECONDS_PER_HOUR
@@ -149,13 +147,13 @@ def test_json_roundtrip_external_units_and_file_io(tmp_path: Path) -> None:
 
     # Check external units in serialized JSON
     assert raw["units"] == "external"
-    assert raw["general"]["open_hour"] == pytest.approx(8.5)
-    assert raw["general"]["close_hour"] == pytest.approx(21.5)
+    assert set(raw["general"]) == {"mode", "horizon_days", "warmup_days"}
     assert raw["arrivals"]["breaks_hour"][0] == pytest.approx(9.0)
     assert raw["arrivals"]["rates_visit_per_hour"][0] == pytest.approx(6.0)
     assert raw["arrivals"]["rates_order_per_hour"][-1] == pytest.approx(16.0)
     assert raw["customer"]["eta_max_wait_min"] == pytest.approx(45.0)
-    assert raw["staff"]["employees"][0]["shifts"][0]["start_hour"] == pytest.approx(9.0)
+    assert raw["staff"]["employees"][0]["shifts"][0]["start_hour"] == pytest.approx(8.5)
+    assert raw["staff"]["employees"][0]["shifts"][0]["end_hour"] == pytest.approx(21.5)
     assert raw["staff"]["employees"][0]["shifts"][0]["break_start_hour"] == pytest.approx(13.5)
     assert raw["logistics"]["outbound_arrival_hour"] == pytest.approx(20.0)
     assert raw["logistics"]["T_store_days"] == pytest.approx(5.0)
@@ -168,8 +166,7 @@ def test_json_roundtrip_external_units_and_file_io(tmp_path: Path) -> None:
 
     for loaded in (loaded_from_str, loaded_from_path, loaded_from_path_str):
         assert loaded.name == "roundtrip_ozon"
-        assert loaded.general.open_sec == pytest.approx(8.5 * SECONDS_PER_HOUR)
-        assert loaded.general.close_sec == pytest.approx(21.5 * SECONDS_PER_HOUR)
+        assert daily_open_windows(loaded.staff, 0) == [(8.5 * SECONDS_PER_HOUR, 21.5 * SECONDS_PER_HOUR)]
         assert loaded.customer.eta_max_wait_sec == pytest.approx(45.0 * SECONDS_PER_MINUTE)
         assert loaded.logistics.T_store_sec == pytest.approx(5.0 * SECONDS_PER_DAY)
         assert loaded.arrivals.breaks_sec == pytest.approx(cfg.arrivals.breaks_sec)
@@ -194,7 +191,7 @@ def test_dict_and_json_roundtrip_internal_seconds() -> None:
     cfg = ScenarioConfig.default_ozon()
     internal_dict = cfg.to_dict(external_units=False)
     assert internal_dict["units"] == "internal_sec"
-    assert internal_dict["general"]["open_sec"] == pytest.approx(9.0 * SECONDS_PER_HOUR)
+    assert internal_dict["staff"]["employees"][0]["shifts"][0]["start_sec"] == 9.0 * SECONDS_PER_HOUR
     assert internal_dict["logistics"]["T_store_sec"] == pytest.approx(7.0 * SECONDS_PER_DAY)
 
     restored_from_dict = ScenarioConfig.from_dict(internal_dict)
@@ -203,6 +200,15 @@ def test_dict_and_json_roundtrip_internal_seconds() -> None:
     internal_json = cfg.to_json(external_units=False)
     restored_from_json = ScenarioConfig.from_json(internal_json)
     assert restored_from_json == cfg
+
+
+def test_legacy_general_schedule_is_ignored_when_loading_json() -> None:
+    payload = ScenarioConfig.default_ozon().to_dict(external_units=True)
+    payload["general"].update(open_hour=0, close_hour=24, round_the_clock=True, close_policy="hard_close")
+    cfg = ScenarioConfig.from_json(json.dumps(payload))
+
+    assert daily_open_windows(cfg.staff, 0) == [(9.0 * SECONDS_PER_HOUR, 21.0 * SECONDS_PER_HOUR)]
+    assert set(json.loads(cfg.to_json())["general"]) == {"mode", "horizon_days", "warmup_days"}
 
 
 def test_dist_config_unit_conversions_on_boundary() -> None:

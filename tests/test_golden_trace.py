@@ -13,7 +13,8 @@ GOLDEN_SEED: int = 42
 GOLDEN_REP: int = 0
 GOLDEN_HORIZON_DAYS: float = 2.0
 GOLDEN_WARMUP_DAYS: float = 0.0
-GOLDEN_TRACE_DIGEST: str = "eb0c93edaac7f910383bb29009bfc42e77a2c93d6e38671b056dcc21d37fffb2"
+# The shift clock runs before other events at its boundaries and logs only the signal and day.
+GOLDEN_TRACE_DIGEST: str = "483899e05f86d2a3c9e4357f4941ea0823d71d42a9cdd19bc4ff895e8ec65f7b"
 GOLDEN_EVENTS_COUNT: int = 8380
 GOLDEN_ARRIVALS_TOTAL: int = 304
 GOLDEN_SERVED_COUNT: int = 252

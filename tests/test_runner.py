@@ -35,11 +35,8 @@ def _make_fast_mode_a_config(*, horizon_days: float = 1.0, rate_per_hour: float 
     cfg.general.mode = "exogenous_A"
     cfg.general.horizon_days = horizon_days
     cfg.general.warmup_days = 0.0
-    cfg.general.round_the_clock = False
-    cfg.general.open_sec = 9.0 * SECONDS_PER_HOUR
-    cfg.general.close_sec = 21.0 * SECONDS_PER_HOUR
-
-    cfg.arrivals.breaks_sec = [cfg.general.open_sec, cfg.general.close_sec]
+    shift = ShiftInterval()
+    cfg.arrivals.breaks_sec = [shift.start_sec, shift.end_sec]
     cfg.arrivals.rates_visit_per_sec = [rate_per_hour / SECONDS_PER_HOUR]
     cfg.arrivals.weekday_mults = [1.0]
     cfg.arrivals.promo_mults = [1.0]
@@ -56,7 +53,7 @@ def _make_fast_mode_a_config(*, horizon_days: float = 1.0, rate_per_hour: float 
         EmployeeConfig(
             emp_id="E1",
             name="Emp 1",
-            shifts=[ShiftInterval(start_sec=cfg.general.open_sec, end_sec=cfg.general.close_sec)],
+            shifts=[shift],
         )
     ]
     return cfg
@@ -80,12 +77,7 @@ def _make_fast_mode_b_config(
         EmployeeConfig(
             emp_id=f"E{i+1}",
             name=f"Emp {i+1}",
-            shifts=[
-                ShiftInterval(
-                    start_sec=cfg.general.open_sec,
-                    end_sec=cfg.general.close_sec,
-                )
-            ],
+            shifts=[ShiftInterval()],
         )
         for i in range(n_staff)
     ]

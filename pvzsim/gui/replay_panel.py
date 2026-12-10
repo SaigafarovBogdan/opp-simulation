@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
+from copy import deepcopy
+import math
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font, ttk
 from typing import Any
 
 from pvzsim.core.stats import RunResult
@@ -18,6 +21,7 @@ from pvzsim.gui.pipeline_view import (
     extract_initial_stock,
 )
 from pvzsim.model.config import SECONDS_PER_DAY, SECONDS_PER_HOUR, ScenarioConfig
+from pvzsim.model.schedule import employee_shifts_on_day, iter_open_windows
 from pvzsim.runtime.engine import run as run_simulation
 from pvzsim.runtime.trace import TraceEvent
 
@@ -43,6 +47,12 @@ _GANTT_STATE_COLORS: dict[str, str] = {
 }
 
 _ON_SHIFT_NON_BUSY_STATES: frozenset[str] = frozenset({"ON_SHIFT", "IDLE", "SUSPENDED"})
+_GANTT_TICK_STEPS = (
+    0.01, 0.1, 1, 5, 15, 30, 60, 300, 900, 1800,
+    SECONDS_PER_HOUR, 2 * SECONDS_PER_HOUR, 3 * SECONDS_PER_HOUR,
+    6 * SECONDS_PER_HOUR, 12 * SECONDS_PER_HOUR,
+    SECONDS_PER_DAY, 2 * SECONDS_PER_DAY, 3 * SECONDS_PER_DAY, 7 * SECONDS_PER_DAY,
+)
 
 
 def _format_sim_time(t_sec: float) -> str:
@@ -53,6 +63,36 @@ def _format_sim_time(t_sec: float) -> str:
     mm = int((tod % SECONDS_PER_HOUR) // 60.0)
     ss = int(tod % 60.0)
     return f"День {day}, {hh:02d}:{mm:02d}:{ss:02d} ({sec:.0f} с)"
+
+
+def _format_gantt_time(t_sec: float, show_day: bool) -> str:
+    day, tod = divmod(round(t_sec, 3), SECONDS_PER_DAY)
+    hour, remaining = divmod(tod, SECONDS_PER_HOUR)
+    minute, second = divmod(remaining, 60)
+    clock = f"{int(hour):02d}:{int(minute):02d}"
+    if second:
+        clock += f":{second:06.3f}".rstrip("0").rstrip(".")
+    return f"Д{int(day) + 1} {clock}" if show_day else clock
+
+
+def _last_staff_work_end(events: Sequence[TraceEvent], horizon: float) -> float:
+    """Find the latest positive-duration work; idle/warehouse events do not extend the plot."""
+    last_work_end = 0.0
+    states: dict[str, tuple[float, str]] = {}
+    for event in events:
+        t = float(event.t)
+        if t > horizon:
+            break
+        if event.kind != "fsm" or not event.ent.startswith("E:"):
+            continue
+        since, state = states.get(event.ent, (0.0, str(event.data.get("from", "OFF_SHIFT"))))
+        if state in BUSY_STATES and t > since:
+            last_work_end = t
+        states[event.ent] = (t, str(event.data["to"]))
+
+    if any(state in BUSY_STATES and since < horizon for since, state in states.values()):
+        return horizon
+    return last_work_end
 
 
 def _compute_staff_utilization(state: ReplayState, display_t: float) -> tuple[float, int, int]:
@@ -117,9 +157,12 @@ class ReplayPanel(ttk.Frame):
             self._config = ScenarioConfig.default_ozon()
 
         self._run_result: RunResult | None = None
+        self._run_config: ScenarioConfig | None = None
         self._events: list[TraceEvent] = []
         self._event_idx: int = 0
-        self._initial_stock: int = 0
+        self._start_event_idx: int = 0
+        self._end_event_idx: int = 0
+        self._start_state: ReplayState = ReplayState()
         self._state: ReplayState = ReplayState()
         self._t_min: float = 0.0
         self._t_max: float = SECONDS_PER_DAY
@@ -129,6 +172,9 @@ class ReplayPanel(ttk.Frame):
         self._updating_scale: bool = False
         self._tick_ms: int = 50
         self._demo_seed: int = 42
+        self._gantt_domain: tuple[float, float] | None = None
+        self._gantt_close: float = 0.0
+        self._gantt_shifts: dict[str, list[tuple[float, float]]] = {}
 
         self._horizon_var = tk.StringVar(value="1 день")
         self._speed_var = tk.StringVar(value="x1000")
@@ -147,8 +193,7 @@ class ReplayPanel(ttk.Frame):
             value="Renege: 0 | WaitAb: 0 | NotReady: 0 | Close: 0"
         )
 
-        self.columnconfigure(0, weight=3)
-        self.columnconfigure(1, weight=2)
+        self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=3)
         self.rowconfigure(2, weight=2)
 
@@ -186,24 +231,28 @@ class ReplayPanel(ttk.Frame):
         return self._config
 
     def set_config(self, config: ScenarioConfig) -> None:
-        """Update displayed configuration (e.g., when edited in Tab 1)."""
+        """Update the scenario for the next run without changing the loaded run."""
         self._config = config
-        self.pipeline_view.set_config(config)
-        self._refresh_ui()
+        if self._run_config is None:
+            self.pipeline_view.set_config(config)
+            self._refresh_ui()
 
     def _build_controls(self) -> None:
         bar = ttk.Frame(self, padding=(2, 2, 2, 6))
         bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        bar.columnconfigure(0, weight=1)
+        buttons = ttk.Frame(bar)
+        buttons.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
 
         self.run_demo_button = ttk.Button(
-            bar,
+            buttons,
             text="Запустить демо-день / неделю",
             command=self.run_demo,
         )
         self.run_demo_button.pack(side="left", padx=(0, 6))
 
         self.horizon_combo = ttk.Combobox(
-            bar,
+            buttons,
             textvariable=self._horizon_var,
             values=("1 день", "Полный горизонт"),
             state="readonly",
@@ -211,18 +260,18 @@ class ReplayPanel(ttk.Frame):
         )
         self.horizon_combo.pack(side="left", padx=(0, 12))
 
-        self.reset_button = ttk.Button(bar, text="⏮ В начало", width=10, command=self.reset)
+        self.reset_button = ttk.Button(buttons, text="⏮ В начало", width=10, command=self.reset)
         self.reset_button.pack(side="left", padx=(0, 4))
 
-        self.play_button = ttk.Button(bar, text="▶ Play", width=9, command=self.toggle_play)
+        self.play_button = ttk.Button(buttons, text="▶ Play", width=9, command=self.toggle_play)
         self.play_button.pack(side="left", padx=(0, 4))
 
-        self.step_button = ttk.Button(bar, text="⏭ Step", width=8, command=self.step)
+        self.step_button = ttk.Button(buttons, text="⏭ Step", width=8, command=self.step)
         self.step_button.pack(side="left", padx=(0, 10))
 
-        ttk.Label(bar, text="Скорость:").pack(side="left", padx=(0, 4))
+        ttk.Label(buttons, text="Скорость:").pack(side="left", padx=(0, 4))
         self.speed_combo = ttk.Combobox(
-            bar,
+            buttons,
             textvariable=self._speed_var,
             values=tuple(_SPEED_FACTORS.keys()),
             state="readonly",
@@ -238,15 +287,16 @@ class ReplayPanel(ttk.Frame):
             variable=self._scale_var,
             command=self._on_scale_move,
         )
-        self.time_scale.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.time_scale.grid(row=1, column=0, sticky="ew", padx=(0, 10))
 
-        ttk.Label(
+        self._time_label = ttk.Label(
             bar,
             textvariable=self._time_label_var,
             font=("TkDefaultFont", 9, "bold"),
-            width=26,
+            width=-26,
             anchor="e",
-        ).pack(side="right")
+        )
+        self._time_label.grid(row=1, column=1, sticky="e")
 
     def _build_main_area(self) -> None:
         schema_frame = ttk.LabelFrame(self, text="Интерактивная схема ПВЗ (Replay)", padding=4)
@@ -262,7 +312,7 @@ class ReplayPanel(ttk.Frame):
         )
         self.pipeline_view.grid(row=0, column=0, sticky="nsew")
 
-        dash = ttk.LabelFrame(self, text="Живой дашборд", padding=8)
+        dash = ttk.LabelFrame(self, text="Живой дашборд", padding=6)
         dash.grid(row=1, column=1, sticky="nsew", pady=(0, 6))
         dash.columnconfigure(0, weight=1)
 
@@ -270,13 +320,13 @@ class ReplayPanel(ttk.Frame):
             dash,
             textvariable=self._open_status_var,
             font=("TkDefaultFont", 10, "bold"),
-        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
+        ).grid(row=0, column=0, sticky="w", pady=(0, 4))
 
         ttk.Label(dash, textvariable=self._events_progress_var, foreground="#475569").grid(
-            row=1, column=0, sticky="w", pady=(0, 8)
+            row=1, column=0, sticky="w", pady=(0, 4)
         )
 
-        ttk.Separator(dash, orient="horizontal").grid(row=2, column=0, sticky="ew", pady=(0, 8))
+        ttk.Separator(dash, orient="horizontal").grid(row=2, column=0, sticky="ew", pady=(0, 4))
 
         ttk.Label(
             dash,
@@ -301,9 +351,9 @@ class ReplayPanel(ttk.Frame):
             textvariable=self._util_var,
             font=("TkDefaultFont", 10, "bold"),
             foreground="#6d28d9",
-        ).grid(row=6, column=0, sticky="w", pady=(6, 4))
+        ).grid(row=6, column=0, sticky="w", pady=(4, 2))
 
-        ttk.Separator(dash, orient="horizontal").grid(row=7, column=0, sticky="ew", pady=6)
+        ttk.Separator(dash, orient="horizontal").grid(row=7, column=0, sticky="ew", pady=4)
 
         ttk.Label(
             dash,
@@ -328,24 +378,31 @@ class ReplayPanel(ttk.Frame):
 
         legend = ttk.Frame(gantt_frame)
         legend.grid(row=0, column=0, sticky="ew", pady=(0, 3))
-        for st_key, label_txt in (
+        entries = (
+            ("ON_SHIFT", "По графику"),
+            ("OFF_SHIFT", "Вне смены"),
             ("SERVING_SESSION", "Клиенты"),
             ("RECEIVING_SHIPMENT", "Приёмка"),
             ("SHELVING", "Раскладка"),
             ("PREPARING_RETURNS", "Возвраты"),
-            ("IDLE", "IDLE"),
-            ("SUSPENDED", "SUSPENDED"),
-            ("OFF_SHIFT", "OFF_SHIFT"),
-        ):
+            ("IDLE", "Ожидание"),
+            ("ON_BREAK", "Перерыв"),
+            ("SUSPENDED", "Пауза задачи"),
+            ("ADMIN", "Админ."),
+        )
+        for index, (st_key, label_txt) in enumerate(entries):
+            row, col = divmod(index, 5)
+            entry = ttk.Frame(legend)
+            entry.grid(row=row, column=col, sticky="w")
             swatch = tk.Label(
-                legend,
+                entry,
                 text="  ",
                 bg=_GANTT_STATE_COLORS[st_key],
                 relief="solid",
                 borderwidth=1,
             )
             swatch.pack(side="left", padx=(4, 2))
-            ttk.Label(legend, text=label_txt).pack(side="left", padx=(0, 8))
+            ttk.Label(entry, text=label_txt).pack(side="left", padx=(0, 8))
 
         self.gantt_canvas = tk.Canvas(
             gantt_frame,
@@ -355,6 +412,8 @@ class ReplayPanel(ttk.Frame):
             highlightbackground="#cbd5e1",
         )
         self.gantt_canvas.grid(row=1, column=0, sticky="nsew")
+        self._gantt_tick_font = font.Font(root=self, font=("TkDefaultFont", 8))
+        self._gantt_staff_font = font.Font(root=self, font=("TkDefaultFont", 8, "bold"))
         self.gantt_canvas.bind("<Configure>", lambda _e: self._render_gantt())
 
     def run_demo(self) -> RunResult:
@@ -377,64 +436,82 @@ class ReplayPanel(ttk.Frame):
     ) -> None:
         """Load an existing `RunResult` with full trace events into the Replay player."""
         self.pause()
-        if config is not None:
-            self._config = config
-            self.pipeline_view.set_config(config)
+        self._run_config = deepcopy(config if config is not None else self._resolve_config())
+        self.pipeline_view.set_config(self._run_config)
 
         self._run_result = result
         self._events = list(result.trace_events or ())
-        self._initial_stock = extract_initial_stock(self._events)
+        horizon = max(0.0, float(result.t_end))
+        self._load_gantt_schedule(self._run_config, horizon)
+        self._t_min, self._t_max = self._gantt_domain or (0.0, horizon)
 
-        max_ev_t = max((float(ev.t) for ev in self._events), default=0.0)
-        t_end = float(result.t_end) if result.t_end > 0.0 else max_ev_t
-        if t_end <= 0.0:
-            t_end = SECONDS_PER_DAY
-        self._t_min = 0.0
-        self._t_max = t_end
+        # Events through the opening boundary define the starting snapshot, not playback progress.
+        self._start_event_idx = bisect_right(self._events, self._t_min, key=lambda ev: ev.t)
+        self._end_event_idx = bisect_right(self._events, self._t_max, key=lambda ev: ev.t)
+        self._start_state = ReplayReducer.seek(self._events, self._t_min)
+        self._state = self._start_state.clone()
+        self._event_idx = self._start_event_idx
+        self._current_t = self._t_min
 
         self.time_scale.configure(from_=self._t_min, to=self._t_max)
-        self.seek_to(0.0)
+        self._refresh_ui()
+
+    def _load_gantt_schedule(self, config: ScenarioConfig, horizon: float) -> None:
+        self._gantt_domain = None
+        self._gantt_close = 0.0
+        self._gantt_shifts.clear()
+        open_windows = list(iter_open_windows(config.staff, horizon))
+        if not open_windows:
+            return
+
+        first_open = open_windows[0][0]
+        self._gantt_close = open_windows[-1][1]
+        last_work_end = _last_staff_work_end(self._events, horizon)
+        self._gantt_domain = (first_open, max(self._gantt_close, last_work_end))
+
+        first_day = int(first_open // SECONDS_PER_DAY)
+        day_limit = math.ceil(self._gantt_close / SECONDS_PER_DAY)
+        for employee in config.staff.employees:
+            emp_id = str(employee.emp_id)
+            emp_key = emp_id if emp_id.startswith("E:") else f"E:{emp_id}"
+            shifts = self._gantt_shifts.setdefault(emp_key, [])
+            for day in range(first_day, day_limit):
+                base = day * SECONDS_PER_DAY
+                for shift in employee_shifts_on_day(employee, day):
+                    start = base + float(shift.start_sec)
+                    end = min(horizon, base + float(shift.end_sec))
+                    if end > start:
+                        shifts.append((start, end))
 
     def reset(self) -> None:
-        """Pause and jump back to `t=0`."""
+        """Pause and jump back to the start of playback."""
         self.pause()
-        self.seek_to(0.0)
+        self.seek_to(self._t_min)
 
     def seek_to(self, target_t: float) -> ReplayState:
-        """Seek replay state to ``target_t`` (replaying from `t=0` when moving backwards)."""
+        """Seek within playback bounds, restoring the starting snapshot when moving backwards."""
         clamped = min(self._t_max, max(self._t_min, float(target_t)))
-        if clamped < self._current_t or self._event_idx > len(self._events):
-            self._state = ReplayReducer.seek(
-                self._events, clamped, initial_stock=self._initial_stock
-            )
-            idx = 0
-            n = len(self._events)
-            while idx < n and float(self._events[idx].t) <= clamped:
-                idx += 1
-            self._event_idx = idx
-        else:
-            if self._event_idx == 0 and self._state.shelf_count == 0 and self._initial_stock > 0:
-                self._state.shelf_count = self._initial_stock
-            n = len(self._events)
-            while self._event_idx < n and float(self._events[self._event_idx].t) <= clamped:
-                _apply_event_inplace(self._state, self._events[self._event_idx])
-                self._event_idx += 1
+        if clamped < self._current_t:
+            self._state = self._start_state.clone()
+            self._event_idx = self._start_event_idx
+
+        while self._event_idx < self._end_event_idx and self._events[self._event_idx].t <= clamped:
+            _apply_event_inplace(self._state, self._events[self._event_idx])
+            self._event_idx += 1
 
         self._current_t = clamped
         self._refresh_ui()
         return self._state.clone()
 
     def step(self) -> TraceEvent | None:
-        """Advance playback by exactly one trace event."""
+        """Advance by one trace event if one remains within playback bounds."""
         self.pause()
-        if self._event_idx >= len(self._events):
+        if self._event_idx >= self._end_event_idx:
             return None
         ev = self._events[self._event_idx]
-        if self._event_idx == 0 and self._state.shelf_count == 0 and self._initial_stock > 0:
-            self._state.shelf_count = self._initial_stock
         _apply_event_inplace(self._state, ev)
         self._event_idx += 1
-        self._current_t = min(self._t_max, max(self._current_t, float(ev.t)))
+        self._current_t = float(ev.t)
         self._refresh_ui()
         return ev
 
@@ -449,10 +526,10 @@ class ReplayPanel(ttk.Frame):
         """Start asynchronous Tkinter `after` playback loop."""
         if self._is_playing:
             return
-        if not self._events:
+        if not self._events or self._t_min == self._t_max:
             return
         if self._current_t >= self._t_max:
-            self.seek_to(0.0)
+            self.seek_to(self._t_min)
         self._is_playing = True
         self.play_button.configure(text="⏸ Pause")
         self._schedule_next_tick()
@@ -507,10 +584,12 @@ class ReplayPanel(ttk.Frame):
             self._updating_scale = False
 
         self._time_label_var.set(_format_sim_time(self._current_t))
-        self._events_progress_var.set(f"События: {self._event_idx} / {len(self._events)}")
+        played = self._event_idx - self._start_event_idx
+        total = self._end_event_idx - self._start_event_idx
+        self._events_progress_var.set(f"События: {played} / {total}")
 
         st = self._state
-        cfg = self._config
+        cfg = self._run_config or self._config
         self._open_status_var.set(
             f"Статус ПВЗ: {'ОТКРЫТ (OPEN)' if st.is_open else 'ЗАКРЫТ (CLOSED)'}"
         )
@@ -540,101 +619,131 @@ class ReplayPanel(ttk.Frame):
         c = self.gantt_canvas
         c.delete("all")
 
-        w = max(260, c.winfo_width() if c.winfo_width() > 1 else 720)
-        h = max(90, c.winfo_height() if c.winfo_height() > 1 else 150)
+        w = c.winfo_width() if c.winfo_width() > 1 else c.winfo_reqwidth()
+        h = c.winfo_height() if c.winfo_height() > 1 else c.winfo_reqheight()
+        if self._gantt_domain is None:
+            message = (
+                "Запустите прогон для просмотра смен"
+                if self._run_result is None
+                else "На горизонте прогона нет смен"
+            )
+            c.create_text(w / 2, h / 2, text=message, fill="#475569", tags=("gantt-empty",))
+            return
 
-        left_pad = 58.0
-        right_pad = 14.0
-        top_pad = 12.0
-        bot_pad = 22.0
-        plot_w = max(40.0, float(w) - left_pad - right_pad)
-        plot_h = max(30.0, float(h) - top_pad - bot_pad)
-
-        t_span = max(SECONDS_PER_DAY, self._t_max)
-
-        def _tx(t_val: float) -> float:
-            frac = min(1.0, max(0.0, float(t_val) / t_span))
-            return left_pad + frac * plot_w
+        t_start, t_end = self._gantt_domain
+        span = t_end - t_start
+        show_day = t_end >= SECONDS_PER_DAY
 
         # Collect ordered employee IDs
-        emp_ids: list[str] = []
-        seen: set[str] = set()
-        for emp in self._config.staff.employees:
-            key = f"E:{emp.emp_id}" if not str(emp.emp_id).startswith("E:") else str(emp.emp_id)
-            if key not in seen:
-                seen.add(key)
-                emp_ids.append(key)
-        for key in sorted(set(self._state.staff_timeline.keys()) | set(self._state.staff_states.keys())):
-            if key not in seen:
-                seen.add(key)
-                emp_ids.append(key)
-        if not emp_ids:
-            emp_ids = ["E:E1"]
+        trace_ids = set(self._state.staff_timeline) | set(self._state.staff_states)
+        emp_ids = [*self._gantt_shifts, *sorted(trace_ids.difference(self._gantt_shifts))]
+        names = [key.removeprefix("E:") for key in emp_ids]
+
+        tick_font = self._gantt_tick_font
+        left = max(48, max(self._gantt_staff_font.measure(name) for name in names) + 14)
+        right = w - 12
+        top = tick_font.metrics("linespace") + 8
+        bottom = h - tick_font.metrics("linespace") - 9
+        plot_w = right - left
+        plot_h = bottom - top
+        if plot_h < 12 or plot_w < 80:
+            c.create_text(w / 2, h / 2, text="Увеличьте окно для графика", fill="#475569")
+            return
+
+        def _tx(t_val: float) -> float:
+            return left + (t_val - t_start) / span * plot_w
 
         # Time axis ticks & gridlines
-        n_days = max(1, int(round(t_span / SECONDS_PER_DAY)))
-        if n_days == 1:
-            tick_times = [h_idx * SECONDS_PER_HOUR for h_idx in range(0, 25, 3)]
-            tick_labels = [f"{h_idx:02d}:00" for h_idx in range(0, 25, 3)]
-        else:
-            tick_times = [d_idx * SECONDS_PER_DAY for d_idx in range(n_days + 1)]
-            tick_labels = [f"Д{d_idx}" for d_idx in range(n_days + 1)]
+        def _draw_tick(x: float, label: str, anchor: str, *, boundary: bool = False) -> None:
+            c.create_line(x, top, x, bottom + 4, fill="#e2e8f0", width=1)
+            tags = ("gantt-tick", "gantt-boundary") if boundary else ("gantt-tick",)
+            c.create_text(x, bottom + 5, text=label, font=tick_font, fill="#475569", anchor=anchor, tags=tags)
 
-        for t_tick, lbl in zip(tick_times, tick_labels):
-            if t_tick > t_span + 1e-6:
-                continue
-            x = _tx(t_tick)
-            c.create_line(x, top_pad, x, top_pad + plot_h, fill="#e2e8f0", width=1.0)
-            c.create_text(x, top_pad + plot_h + 10, text=lbl, font=("TkDefaultFont", 8), fill="#475569")
+        start_label = _format_gantt_time(t_start, show_day)
+        end_label = _format_gantt_time(t_end, show_day)
+        _draw_tick(left, start_label, "nw", boundary=True)
+        _draw_tick(right, end_label, "ne", boundary=True)
+        left_limit = left + tick_font.measure(start_label) + 10
+        right_limit = right - tick_font.measure(end_label) - 10
+        sample = "Д99 00:00" if show_day else "00:00"
+        target_step = span / max(2, plot_w // (tick_font.measure(sample) + 26))
+        step = next((value for value in _GANTT_TICK_STEPS if value >= target_step), None)
+        if step is None:
+            week = 7 * SECONDS_PER_DAY
+            step = math.ceil(target_step / week) * week
+        tick_t = (math.floor(t_start / step) + 1) * step
+        while tick_t < t_end:
+            x = _tx(tick_t)
+            label = _format_gantt_time(tick_t, show_day)
+            half_width = tick_font.measure(label) / 2
+            if x - half_width >= left_limit and x + half_width <= right_limit:
+                _draw_tick(x, label, "n")
+                left_limit = x + half_width + 10
+            tick_t += step
 
-        lane_h = plot_h / max(1, len(emp_ids))
+        lane_h = plot_h / len(emp_ids)
         bar_pad = min(4.0, lane_h * 0.18)
+        shown_t = min(self._current_t, t_end)
 
-        for idx, emp_key in enumerate(emp_ids):
-            y1 = top_pad + idx * lane_h + bar_pad
-            y2 = top_pad + (idx + 1) * lane_h - bar_pad
-            ymid = (y1 + y2) * 0.5
-            short_name = emp_key.split(":", 1)[-1]
+        for idx, (emp_key, name) in enumerate(zip(emp_ids, names)):
+            y1 = top + idx * lane_h + bar_pad
+            y2 = top + (idx + 1) * lane_h - bar_pad
+            # Leave a strip of planned schedule above the observed state colors.
+            state_y = y1 + min(5.0, (y2 - y1) * 0.25)
             c.create_text(
-                left_pad - 6,
-                ymid,
+                left - 6,
+                (y1 + y2) / 2,
                 anchor="e",
-                text=short_name,
-                font=("TkDefaultFont", 8, "bold"),
+                text=name,
+                font=self._gantt_staff_font,
                 fill="#0f172a",
             )
             c.create_rectangle(
-                left_pad,
-                y1,
-                left_pad + plot_w,
-                y2,
-                fill="#f8fafc",
-                outline="#e2e8f0",
-                width=1.0,
+                left, y1, right, y2, fill=_GANTT_STATE_COLORS["OFF_SHIFT"], outline="",
+                tags=("gantt-lane",),
             )
+            for start, end in self._gantt_shifts.get(emp_key, ()):
+                c.create_rectangle(
+                    _tx(start), y1, _tx(end), y2, fill=_GANTT_STATE_COLORS["ON_SHIFT"], outline="",
+                    tags=("gantt-planned",),
+                )
 
             segments: list[tuple[float, float, str]] = list(self._state.staff_timeline.get(emp_key, ()))
             cur_st = self._state.staff_states.get(emp_key)
             if cur_st is not None:
                 last_t = float(self._state._staff_last_t.get(emp_key, 0.0))
-                if self._current_t > last_t:
-                    segments.append((last_t, self._current_t, cur_st))
+                if shown_t > last_t:
+                    segments.append((last_t, shown_t, cur_st))
 
             for t0, t1, st_name in segments:
-                lo = max(0.0, min(self._current_t, float(t0)))
-                hi = max(lo, min(self._current_t, float(t1)))
-                if hi <= lo:
-                    continue
-                bx1 = _tx(lo)
-                bx2 = _tx(hi)
-                if bx2 - bx1 < 1.0:
-                    bx2 = bx1 + 1.0
-                col = _GANTT_STATE_COLORS.get(st_name, "#64748b")
-                c.create_rectangle(bx1, y1, bx2, y2, fill=col, outline="")
+                lo = max(t_start, t0)
+                hi = min(shown_t, t1)
+                if hi > lo:
+                    c.create_rectangle(
+                        _tx(lo), state_y, _tx(hi), y2,
+                        fill=_GANTT_STATE_COLORS.get(st_name, "#64748b"), outline="",
+                        tags=("gantt-observed",),
+                    )
+
+        notes = []
+        if t_end > self._gantt_close:
+            x = _tx(self._gantt_close)
+            c.create_line(x, top, x, bottom, dash=(4, 3), fill="#92400e", tags=("gantt-close",))
+            notes.append(f"Конец смен: {_format_gantt_time(self._gantt_close, show_day)} (пунктир)")
 
         # Playback cursor line
-        cx = _tx(self._current_t)
-        c.create_line(cx, top_pad - 3, cx, top_pad + plot_h + 2, fill="#dc2626", width=1.8)
+        if t_start <= self._current_t <= t_end:
+            cx = _tx(self._current_t)
+            c.create_line(cx, top - 3, cx, bottom + 2, fill="#dc2626", width=1.8, tags=("gantt-cursor",))
+        elif self._current_t < t_start:
+            notes.append("До первой смены")
+        else:
+            notes.append("После графика")
+        if notes:
+            c.create_text(
+                w / 2, 4, text=" · ".join(notes), font=tick_font,
+                fill="#475569", anchor="n", tags=("gantt-note",),
+            )
 
     def _on_destroy(self, event: tk.Event[Any]) -> None:
         if event.widget is self:

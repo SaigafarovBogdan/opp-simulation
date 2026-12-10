@@ -47,8 +47,6 @@ def _make_stationary_mode_a_config(
     cfg.general.mode = "exogenous_A"
     cfg.general.horizon_days = horizon_days
     cfg.general.warmup_days = warmup_days
-    cfg.general.round_the_clock = True
-    cfg.general.close_policy = "serve_queued"
 
     cfg.arrivals.breaks_sec = [0.0, SECONDS_PER_DAY]
     cfg.arrivals.rates_visit_per_sec = [rate_per_sec]
@@ -85,6 +83,58 @@ def _make_stationary_mode_a_config(
 # ---------------------------------------------------------------------------
 # Fast unit tests of analytical formulas & Kolmogorov ODE properties
 # ---------------------------------------------------------------------------
+
+
+def test_arrival_profiles_use_shift_windows_for_visits_only() -> None:
+    cfg = ScenarioConfig.default_ozon()
+    cfg.arrivals.breaks_sec = [0.0, SECONDS_PER_DAY]
+    cfg.arrivals.rates_visit_per_sec = [0.5]
+    cfg.arrivals.rates_order_per_sec = [0.25]
+    cfg.arrivals.weekday_mults = [1.0]
+    cfg.arrivals.promo_mults = [1.0]
+    cfg.staff.employees = [
+        EmployeeConfig(weekdays=[0], shifts=[ShiftInterval(10.0, 20.0), ShiftInterval(30.0, 40.0)])
+    ]
+    horizon = SECONDS_PER_DAY + 50.0
+
+    breaks, visit_rates = arrivals_to_breaks(cfg.arrivals, horizon, staff_cfg=cfg.staff)
+    assert breaks == [0.0, 10.0, 20.0, 30.0, 40.0, SECONDS_PER_DAY, horizon]
+    assert visit_rates == [0.0, 0.5, 0.0, 0.5, 0.0, 0.0]
+    assert arrivals_to_breaks(cfg.arrivals, horizon, staff_cfg=cfg.staff, kind="order") == (
+        [0.0, SECONDS_PER_DAY, horizon], [0.25, 0.25]
+    )
+
+
+def test_reference_simulator_filters_visits_and_counts_working_time() -> None:
+    cfg = _make_stationary_mode_a_config(
+        horizon_days=50.0 / SECONDS_PER_DAY,
+        warmup_days=15.0 / SECONDS_PER_DAY,
+        rate_per_sec=0.0,
+        n_staff=1,
+        service_dist=DistConfig(family="det", mean=1.0, scv=0.0),
+    )
+    cfg.staff.employees[0].shifts = [ShiftInterval(10.0, 20.0), ShiftInterval(30.0, 40.0)]
+    res = run_simple_simpy_resource(cfg, arrival_times=[9, 10, 19, 20, 25, 30, 39, 40])
+
+    assert res.arrivals_total == res.served_count == 3
+    assert res.staff_time_by_state == {"SERVING_SESSION": 3.0, "IDLE": 12.0}
+
+
+def test_reference_simulator_keeps_mode_a_rng_indices_for_explicit_visits() -> None:
+    cfg = _make_stationary_mode_a_config(
+        horizon_days=1.0,
+        warmup_days=0.0,
+        rate_per_sec=0.0,
+        n_staff=1,
+        service_dist=DistConfig(family="exp", mean=2.0, scv=1.0),
+    )
+    cfg.staff.employees[0].shifts = [ShiftInterval(100.0, 165.0), ShiftInterval(300.0, 340.0)]
+    times = [49.0, 115.0, 166.0, 310.0]
+
+    main = run(cfg, arrival_times=times)
+    reference = run_simple_simpy_resource(cfg, arrival_times=times)
+    assert main.served_count == reference.served_count == 2
+    assert main.service_total_list == pytest.approx(reference.service_total_list)
 
 
 def test_mm1_matches_mmc_with_c1_and_zero_arrival() -> None:
@@ -441,10 +491,6 @@ def test_validation_nonstationary_mt_m_ct_k_vs_kolmogorov_ode() -> None:
     cfg.general.mode = "exogenous_A"
     cfg.general.horizon_days = horizon_sec / SECONDS_PER_DAY
     cfg.general.warmup_days = 0.0
-    cfg.general.round_the_clock = False
-    cfg.general.open_sec = 0.0
-    cfg.general.close_sec = horizon_sec
-    cfg.general.close_policy = "serve_queued"
 
     cfg.arrivals.breaks_sec = breaks
     cfg.arrivals.rates_visit_per_sec = rates
@@ -476,7 +522,7 @@ def test_validation_nonstationary_mt_m_ct_k_vs_kolmogorov_ode() -> None:
 
     ode = solve_kolmogorov_ode(
         breaks,
-        arrivals_to_breaks(cfg.arrivals, horizon_sec, open_sec=0.0, close_sec=horizon_sec),
+        arrivals_to_breaks(cfg.arrivals, horizon_sec, staff_cfg=cfg.staff),
         mu,
         staff_schedule_to_breaks(cfg.staff, horizon_sec),
         cfg.customer.K_q,

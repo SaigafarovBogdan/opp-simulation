@@ -422,8 +422,6 @@ def _make_stationary_mode_a_config(
     cfg.general.mode = "exogenous_A"
     cfg.general.horizon_days = horizon_days
     cfg.general.warmup_days = warmup_days
-    cfg.general.round_the_clock = True
-    cfg.general.close_policy = "serve_queued"
 
     cfg.arrivals.breaks_sec = [0.0, SECONDS_PER_DAY]
     cfg.arrivals.rates_visit_per_sec = [rate_per_sec]
@@ -516,13 +514,12 @@ def _simulate_multiclass_mg1(
                     EmployeeConfig(
                         emp_id="E1",
                         name="Emp 1",
-                        shifts=[ShiftInterval(start_sec=0.0, end_sec=horizon_sec)],
+                        shifts=[ShiftInterval(start_sec=0.0, end_sec=SECONDS_PER_DAY)],
                     )
                 ],
                 dispatch_policy=dispatch_policy,
                 aging_alpha=aging_alpha,
             ),
-            round_the_clock=True,
             horizon_sec=horizon_sec,
         )
 
@@ -998,10 +995,6 @@ def run_all_benchmarks(
             cfg_ode.general.mode = "exogenous_A"
             cfg_ode.general.horizon_days = horizon_sec / SECONDS_PER_DAY
             cfg_ode.general.warmup_days = 0.0
-            cfg_ode.general.round_the_clock = False
-            cfg_ode.general.open_sec = 0.0
-            cfg_ode.general.close_sec = horizon_sec
-            cfg_ode.general.close_policy = "serve_queued"
 
             cfg_ode.arrivals.breaks_sec = list(breaks)
             cfg_ode.arrivals.rates_visit_per_sec = list(rates)
@@ -1039,7 +1032,7 @@ def run_all_benchmarks(
             t_dense = np.linspace(0.0, horizon_sec, 73)
             ode = solve_kolmogorov_ode(
                 t_dense,
-                arrivals_to_breaks(cfg_ode.arrivals, horizon_sec, open_sec=0.0, close_sec=horizon_sec),
+                arrivals_to_breaks(cfg_ode.arrivals, horizon_sec, staff_cfg=cfg_ode.staff),
                 mu,
                 staff_schedule_to_breaks(cfg_ode.staff, horizon_sec),
                 cfg_ode.customer.K_q,
