@@ -6,7 +6,6 @@ build-backend = "setuptools.build_meta"
 name = "pvzsim"
 version = "0.1.0"
 description = "Discrete-event simulation model of an Ozon pickup point (SimPy + Tkinter)"
-readme = "SMO.md"
 requires-python = ">=3.11"
 dependencies = [
     "simpy>=4.1",
