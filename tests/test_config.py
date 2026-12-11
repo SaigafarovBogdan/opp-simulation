@@ -211,6 +211,19 @@ def test_legacy_general_schedule_is_ignored_when_loading_json() -> None:
     assert set(json.loads(cfg.to_json())["general"]) == {"mode", "horizon_days", "warmup_days"}
 
 
+@pytest.mark.parametrize("legacy_value", ["ignore", "zero_cap"])
+def test_legacy_break_policy_is_ignored_but_break_times_are_preserved(legacy_value: str) -> None:
+    payload = ScenarioConfig.default_ozon().to_dict(external_units=True)
+    payload["staff"]["break_policy"] = legacy_value
+    payload["staff"]["employees"][0]["shifts"][0].update(break_start_hour=13, break_end_hour=13.5)
+
+    cfg = ScenarioConfig.from_json(json.dumps(payload))
+
+    shift = cfg.staff.employees[0].shifts[0]
+    assert (shift.break_start_sec, shift.break_end_sec) == (13 * SECONDS_PER_HOUR, 13.5 * SECONDS_PER_HOUR)
+    assert "break_policy" not in json.loads(cfg.to_json())["staff"]
+
+
 def test_dist_config_unit_conversions_on_boundary() -> None:
     d_min = DistConfig.from_dict(
         {

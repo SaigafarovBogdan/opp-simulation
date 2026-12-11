@@ -4,7 +4,7 @@ Runs all 7 research blocks for the coursework and saves outputs strictly as
 CSV tables + PNG/SVG figures (no HTML reports):
 1. ``calibration``        -- empirical chronometry fitting (K-S, AD, AIC)
 2. ``staffing``           -- shift comparisons, paired CRN, constrained staff-hours optimization
-3. ``logistics_policies`` -- flight schedule, notify_at, hot_pick, break_policy="zero_cap"
+3. ``logistics_policies`` -- flight schedule, notify_at, hot_pick, a scheduled staff break
 4. ``dispatch_policies``  -- non_preemptive_steps vs aging vs preemptive_resume
 5. ``sensitivity``        -- 1D OAT around rho~1, Tornado +-20%, 2D grid, LHS + PRCC
 6. ``stress``             -- baseline, black_friday, flight_delay_3h, staff_absence, warehouse_overflow
@@ -671,7 +671,7 @@ def run_section_staffing(
 
 
 # ---------------------------------------------------------------------------
-# Section 3: Logistics policies (flights, notify_at, hot_pick, zero_cap break)
+# Section 3: Logistics policies (flights, notify_at, hot_pick, staff break)
 # ---------------------------------------------------------------------------
 
 
@@ -679,17 +679,16 @@ def _build_c1_break_pair(
     horizon_days: float,
     warmup_days: float,
 ) -> tuple[ScenarioConfig, ScenarioConfig]:
-    """Build c=1 configs with 13:00-13:30 break under break_policy='ignore' vs 'zero_cap'."""
-    cfg_ign = _apply_horizon(scenario_single_staff(), horizon_days, warmup_days)
-    cfg_ign.name = "c1_break_ignore"
-    cfg_ign.staff.break_policy = "ignore"
-    cfg_ign.staff.employees[0].shifts[0].break_start_sec = 13.0 * SECONDS_PER_HOUR
-    cfg_ign.staff.employees[0].shifts[0].break_end_sec = 13.5 * SECONDS_PER_HOUR
+    """Compare one employee's schedule with and without a 13:00–13:30 break."""
+    without_break = _apply_horizon(scenario_single_staff(), horizon_days, warmup_days)
+    without_break.name = "c1_without_break"
 
-    cfg_zc = copy.deepcopy(cfg_ign)
-    cfg_zc.name = "c1_break_zero_cap"
-    cfg_zc.staff.break_policy = "zero_cap"
-    return cfg_ign, cfg_zc
+    with_break = copy.deepcopy(without_break)
+    with_break.name = "c1_with_break"
+    shift = with_break.staff.employees[0].shifts[0]
+    shift.break_start_sec = 13.0 * SECONDS_PER_HOUR
+    shift.break_end_sec = 13.5 * SECONDS_PER_HOUR
+    return without_break, with_break
 
 
 def run_section_logistics_policies(
@@ -698,14 +697,14 @@ def run_section_logistics_policies(
     seed: int,
     workers: int,
 ) -> dict[str, Any]:
-    """Compare flight schedules, notify_at, hot_pick, and break_policy='zero_cap'."""
+    """Compare flight schedules, notify_at, hot_pick, and a scheduled staff break."""
     cfg_hp_off = _apply_horizon(scenario_baseline(), budget.horizon_days, budget.warmup_days)
     cfg_hp_off.name = "hot_pick_off"
     cfg_hp_on = copy.deepcopy(cfg_hp_off)
     cfg_hp_on.name = "hot_pick_on"
     cfg_hp_on.logistics.hot_pick = True
 
-    cfg_brk_ign, cfg_brk_zc = _build_c1_break_pair(
+    cfg_without_break, cfg_with_break = _build_c1_break_pair(
         budget.horizon_days, budget.warmup_days
     )
 
@@ -732,11 +731,11 @@ def run_section_logistics_policies(
             cfg_hp_on,
         ),
         (
-            "Перерыв c=1: ignore vs zero_cap",
-            "break=ignore",
-            "break=zero_cap",
-            cfg_brk_ign,
-            cfg_brk_zc,
+            "Один сотрудник: без перерыва и с перерывом",
+            "without_break",
+            "with_break",
+            cfg_without_break,
+            cfg_with_break,
         ),
     ]
 
@@ -794,7 +793,7 @@ def run_section_logistics_policies(
         "Рейс\n(10:00 vs 18:00)",
         "notify_at\n(scan vs shelve)",
         "hot_pick\n(False vs True)",
-        "Перерыв c=1\n(ignore vs zero_cap)",
+        "Один сотрудник\n(без перерыва / с перерывом)",
     ]
     x = np.arange(len(pair_plot_data))
     w = 0.34
@@ -819,7 +818,7 @@ def run_section_logistics_policies(
             yerr=[err_a_lo, err_a_hi],
             capsize=3,
             color="#3b82f6",
-            label="Вариант A (утро / scan / off / ignore)",
+            label="Вариант A (утро / scan / off / без перерыва)",
         )
         ax.bar(
             x + w / 2,
@@ -828,7 +827,7 @@ def run_section_logistics_policies(
             yerr=[err_b_lo, err_b_hi],
             capsize=3,
             color="#f97316",
-            label="Вариант B (вечер 18 / shelve / on / zero_cap)",
+            label="Вариант B (вечер 18 / shelve / on / с перерывом)",
         )
         ax.set_xticks(x)
         ax.set_xticklabels(short_groups, fontsize=8.5)
@@ -838,7 +837,7 @@ def run_section_logistics_policies(
         ax.legend(fontsize=7.8, loc="best")
 
     fig.suptitle(
-        "Влияние расписания рейсов, notify_at, hot_pick и break_policy='zero_cap' (95% ДИ)",
+        "Влияние расписания рейсов, notify_at, hot_pick и перерыва сотрудника (95% ДИ)",
         fontsize=11.5,
         y=1.01,
     )

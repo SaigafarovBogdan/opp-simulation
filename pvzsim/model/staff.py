@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Generator, Sequence
+from bisect import bisect_right
+from collections import defaultdict
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -338,10 +340,20 @@ class TaskQueue:
 
 
 @dataclass
+class _BreakWindow:
+    start: float
+    end: float
+    remaining: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.remaining = self.end - self.start
+
+
+@dataclass
 class _ShiftWindow:
     start: float
     end: float
-    breaks: list[tuple[float, float]] = field(default_factory=list)
+    breaks: list[_BreakWindow] = field(default_factory=list)
 
 
 class _OpeningDispatch(simpy.Event):
@@ -386,7 +398,9 @@ class StaffAgent:
         self._active_step_process: simpy.Process | None = None
         self._preempt_requested: bool = False
         self._on_shift: bool = False
+        self._break_until = -math.inf
         self._schedule_windows = self._build_shift_windows()
+        self._shift_starts = [window.start for window in self._schedule_windows]
         if self.pool._on_staff_state is not None:
             self.pool._on_staff_state(float(env.now), emp_cfg.emp_id, EMPLOYEE_INITIAL_STATE)
         self.process: simpy.Process = env.process(self._run())
@@ -413,16 +427,13 @@ class StaffAgent:
 
     def is_scheduled_active(self, now: float) -> bool:
         """Return True if `now` falls inside a scheduled shift interval for this agent."""
-        return any(window.start <= now < window.end for window in self._schedule_windows)
+        return self._scheduled_window_at(now) is not None
 
-    def is_in_break_window(self, now: float) -> bool:
-        """Return True if `zero_cap` breaks apply and `now` is inside a break window."""
-        return any(
-            start <= now < end
-            for window in self._schedule_windows
-            if window.start <= now < window.end
-            for start, end in window.breaks
-        )
+    def _scheduled_window_at(self, now: float) -> _ShiftWindow | None:
+        idx = bisect_right(self._shift_starts, now) - 1
+        if idx >= 0 and now < self._schedule_windows[idx].end:
+            return self._schedule_windows[idx]
+        return None
 
     def _transition(
         self,
@@ -540,9 +551,7 @@ class StaffAgent:
     def _execute_task(
         self,
         task: Task,
-        shift_end: float,
-        breaks: Sequence[tuple[float, float]],
-        break_idx: int,
+        window: _ShiftWindow,
     ) -> Generator[simpy.Event, Any, str]:
         self._advance_skippable_steps(task)
         if task.i >= len(task.steps):
@@ -573,11 +582,9 @@ class StaffAgent:
                     task.on_step_complete(task, step, done_t)
                 self._advance_skippable_steps(task)
                 if task.i < len(task.steps) and step.safe_point_after:
-                    while break_idx < len(breaks) and breaks[break_idx][1] <= done_t:
-                        break_idx += 1
                     if (
-                        (done_t >= shift_end and not self._can_work_overtime(shift_end))
-                        or (break_idx < len(breaks) and breaks[break_idx][0] <= done_t)
+                        (done_t >= window.end and not self._can_work_overtime(window.end))
+                        or self.pool._should_pause_for_break(self, window, done_t)
                         or self.pool.has_higher_prio(task)
                     ):
                         self._unbind_task(
@@ -642,8 +649,6 @@ class StaffAgent:
         self._transition("ready", start_t, station="counter")
         self._on_shift = True
         shift_end = window.end
-        breaks = window.breaks
-        break_idx = 0
 
         try:
             if self.pool._opened_at == start_t:
@@ -653,23 +658,27 @@ class StaffAgent:
                 if self._should_end_shift_now(now, shift_end):
                     break
 
-                while break_idx < len(breaks) and breaks[break_idx][1] <= now:
-                    break_idx += 1
-                next_break = breaks[break_idx] if break_idx < len(breaks) else None
-                if next_break is not None and next_break[0] <= now:
+                if now < shift_end:
+                    self.pool._schedule_break(self, window, now)
+                if self._break_until > now:
                     self._transition("start_break", now, station="counter")
-                    yield self.env.timeout(next_break[1] - now)
+                    yield self.env.timeout(self._break_until - now)
                     wake_now = float(self.env.now)
+                    self.pool._notify_break_change()
                     if self._should_end_shift_now(wake_now, shift_end):
                         break
                     self._transition("end_break", wake_now, station="counter")
+                    if wake_now < shift_end:
+                        yield _OpeningDispatch(self.env)
                     continue
 
-                task = self.pool.queue.pop_next(self.env.now)
+                task = None
+                if not self.pool._waiting_for_common_break(self):
+                    task = self.pool.queue.pop_next(now)
                 if task is not None:
                     self.current_task = task
                     try:
-                        yield from self._execute_task(task, shift_end, breaks, break_idx)
+                        yield from self._execute_task(task, window)
                     finally:
                         self.current_task = None
                     continue
@@ -682,9 +691,10 @@ class StaffAgent:
                     self.pool._boundary_event,
                     self.pool.external_hold_signal(),
                 ]
+                if self.pool._break_boundaries:
+                    events.append(self.pool._break_event)
                 if now < shift_end:
-                    deadline = next_break[0] if next_break is not None else shift_end
-                    events.append(self.env.timeout(deadline - now))
+                    events.append(self.env.timeout(shift_end - now))
                 yield self.env.any_of(events)
         finally:
             end_t = float(self.env.now)
@@ -711,22 +721,19 @@ class StaffAgent:
                     windows[-1].end = max(windows[-1].end, s_end)
                 else:
                     windows.append(_ShiftWindow(s_start, s_end))
-                if (
-                    self.pool.staff_cfg.break_policy == "zero_cap"
-                    and shift.break_start_sec is not None
-                    and shift.break_end_sec is not None
-                ):
-                    raw_b0 = max(s_start, day_base + float(shift.break_start_sec))
-                    raw_b1 = min(s_end, day_base + float(shift.break_end_sec))
-                    if raw_b1 > raw_b0:
-                        windows[-1].breaks.append((raw_b0, raw_b1))
+                if shift.break_start_sec is not None and shift.break_end_sec is not None:
+                    b_start = day_base + float(shift.break_start_sec)
+                    b_end = day_base + float(shift.break_end_sec)
+                    if s_start <= b_start < b_end <= s_end:
+                        windows[-1].breaks.append(_BreakWindow(b_start, b_end))
         for window in windows:
-            merged: list[tuple[float, float]] = []
-            for start, end in sorted(window.breaks):
-                if merged and start <= merged[-1][1]:
-                    merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            merged: list[_BreakWindow] = []
+            for rest in sorted(window.breaks, key=lambda interval: interval.start):
+                if merged and rest.start <= merged[-1].end:
+                    previous = merged[-1]
+                    merged[-1] = _BreakWindow(previous.start, max(previous.end, rest.end))
                 else:
-                    merged.append((start, end))
+                    merged.append(rest)
             window.breaks = merged
         return windows
 
@@ -769,6 +776,11 @@ class StaffPool:
         self._started_task_ids: set[int] = set()
         self._active_external_holds: int = 0
         self._external_hold_event: simpy.Event = env.event()
+        self._admitted_visits: set[str] = set()
+        self._pending_common: dict[StaffAgent, tuple[_ShiftWindow, list[_BreakWindow]]] = {}
+        self._next_common_boundary = 0
+        self._common_break_until = -math.inf
+        self._break_event = env.event()
 
         self.queue: TaskQueue = TaskQueue(
             env=env,
@@ -789,6 +801,9 @@ class StaffPool:
             )
             for emp_cfg in staff_cfg.employees
         ]
+        self._break_boundaries, self._common_boundaries = self._build_break_calendar()
+        if self._break_boundaries:
+            env.process(self._run_break_clock())
 
     @property
     def active_external_holds(self) -> int:
@@ -871,13 +886,194 @@ class StaffPool:
         """Return number of employees currently available on shift (excluding `ON_BREAK`)."""
         return self.available_staff_count()
 
-    def is_zero_cap_break_active(self, now: float | None = None) -> bool:
-        """Return True when all scheduled employees are in a zero-capacity break."""
-        if self.staff_cfg.break_policy != "zero_cap":
+    def admit_visit(self, visit_id: str) -> None:
+        """Track a visit from admission through its terminal outcome, not just its tasks."""
+        if self._common_boundaries:
+            self._admitted_visits.add(visit_id)
+
+    def resolve_visit(self, visit_id: str) -> None:
+        """Release a visit after service or abandonment, independently of daily closing."""
+        if visit_id in self._admitted_visits:
+            self._admitted_visits.remove(visit_id)
+            if not self._admitted_visits and self._pending_common:
+                self._notify_break_change()
+
+    def entrance_closed_for_break(self) -> bool:
+        """Close from the scheduled common boundary through the actual loss of coverage."""
+        if not self._common_boundaries:
             return False
-        now_f = float(self.env.now if now is None else now)
-        scheduled = [agent for agent in self.agents if agent.is_scheduled_active(now_f)]
-        return bool(scheduled) and all(agent.is_in_break_window(now_f) for agent in scheduled)
+        now = float(self.env.now)
+        self._request_due_common_breaks(now)
+        if self._pending_common:
+            return True
+        # Don't reopen for a temporary overlap if the counter would be uncovered again.
+        return now < self._common_break_until and (
+            self._covered_until(now, self._common_break_until) < self._common_break_until
+        )
+
+    def _build_break_calendar(self) -> tuple[list[float], list[float]]:
+        """Find roster boundaries and times when no scheduled employee covers the counter."""
+        windows = [window for agent in self.agents for window in agent._schedule_windows]
+        if not any(window.breaks for window in windows):
+            return [], []
+        roster_changes: dict[float, int] = defaultdict(int)
+        break_changes: dict[float, int] = defaultdict(int)
+        for window in windows:
+            roster_changes[window.start] += 1
+            roster_changes[window.end] -= 1
+            for rest in window.breaks:
+                break_changes[rest.start] += 1
+                break_changes[rest.end] -= 1
+
+        boundaries: list[float] = []
+        common: list[float] = []
+        rostered = on_break = 0
+        for t in sorted(roster_changes.keys() | break_changes.keys()):
+            if 0.0 < self.horizon_sec <= t:
+                break
+            boundaries.append(t)
+            rostered += roster_changes[t]
+            on_break += break_changes[t]
+            if rostered and on_break == rostered:
+                common.append(t)
+        return boundaries, common
+
+    def _notify_break_change(self) -> None:
+        self._break_event.succeed()
+        self._break_event = self.env.event()
+
+    def _run_break_clock(self) -> Generator[simpy.Event, Any, None]:
+        for t in self._break_boundaries:
+            if t > self.env.now:
+                yield self.env.timeout(t - self.env.now)
+            self._request_due_common_breaks(float(self.env.now))
+            self._notify_break_change()
+
+    def _request_due_common_breaks(self, now: float) -> None:
+        for agent, (window, _) in list(self._pending_common.items()):
+            if now >= window.end:
+                del self._pending_common[agent]
+        while self._next_common_boundary < len(self._common_boundaries):
+            boundary = self._common_boundaries[self._next_common_boundary]
+            if boundary > now:
+                break
+            self._next_common_boundary += 1
+            for agent in self.agents:
+                window = agent._scheduled_window_at(boundary)
+                if window is None or now >= window.end:
+                    continue
+                for rest in window.breaks:
+                    if rest.start <= boundary < rest.end and rest.remaining > 0.0:
+                        _, requested = self._pending_common.setdefault(agent, (window, []))
+                        if rest not in requested:
+                            requested.append(rest)
+                        break
+
+    def _waiting_for_common_break(self, agent: StaffAgent) -> bool:
+        request = self._pending_common.get(agent)
+        return request is not None and self.env.now < request[0].end and not self._admitted_visits
+
+    def _covered_until(self, now: float, limit: float, excluding: StaffAgent | None = None) -> float:
+        """Find continuous roster coverage, accounting for committed break deadlines."""
+        coverage = []
+        for agent in self.agents:
+            if agent is excluding:
+                continue
+            available_at = max(now, agent._break_until)
+            first = max(0, bisect_right(agent._shift_starts, available_at) - 1)
+            for i in range(first, len(agent._schedule_windows)):
+                window = agent._schedule_windows[i]
+                start = max(window.start, available_at)
+                if start >= limit:
+                    break
+                if start < window.end:
+                    coverage.append((start, window.end))
+        covered_until = now
+        for start, end in sorted(coverage):
+            if start > covered_until:
+                break
+            if end >= limit:
+                return limit
+            covered_until = max(covered_until, end)
+        return covered_until
+
+    def _next_common_start(self) -> float:
+        if self._next_common_boundary < len(self._common_boundaries):
+            return self._common_boundaries[self._next_common_boundary]
+        return math.inf
+
+    def _personal_break(
+        self, agent: StaffAgent, window: _ShiftWindow, now: float
+    ) -> tuple[_BreakWindow, float] | None:
+        if self._pending_common:
+            return None
+        for rest in window.breaks:
+            if rest.start > now:
+                break
+            if rest.remaining > 0.0:
+                # End personal segments at a common boundary so staff can drain the visits.
+                limit = min(now + rest.remaining, window.end, self._next_common_start())
+                end = self._covered_until(now, limit, excluding=agent)
+                if end > now:
+                    return rest, end
+                break
+        return None
+
+    def _should_pause_for_break(self, agent: StaffAgent, window: _ShiftWindow, now: float) -> bool:
+        if not self._break_boundaries or now >= window.end:
+            return False
+        self._request_due_common_breaks(now)
+        return self._waiting_for_common_break(agent) or self._personal_break(agent, window, now) is not None
+
+    def _start_common_break(self, now: float) -> None:
+        ends = {
+            agent: min(window.end, now + sum(rest.remaining for rest in rests))
+            for agent, (window, rests) in self._pending_common.items()
+        }
+        common_end = min(
+            (end for agent, end in ends.items() if end < self._pending_common[agent][0].end),
+            default=max(ends.values()),
+        )
+        self._common_break_until = max(self._common_break_until, common_end)
+        for agent, end in ends.items():
+            agent._break_until = min(end, common_end)
+
+        # After the first employee can return, longer budgets are personal again.
+        # Reserve only continuously covered tails; defer any remainder.
+        for agent, (_, rests) in self._pending_common.items():
+            end = ends[agent]
+            limit = min(end, self._next_common_start())
+            if limit > common_end:
+                agent._break_until = self._covered_until(common_end, limit, excluding=agent)
+            elapsed = agent._break_until - now
+            for rest in rests:
+                credited = min(elapsed, rest.remaining)
+                rest.remaining = 0.0 if agent._break_until >= end else rest.remaining - credited
+                elapsed -= credited
+        self._pending_common.clear()
+        self._notify_break_change()
+
+    def _schedule_break(self, agent: StaffAgent, window: _ShiftWindow, now: float) -> None:
+        if not self._break_boundaries:
+            return
+        self._request_due_common_breaks(now)
+        if self._pending_common:
+            # All participants finish their current step at a safe point before resting.
+            if not self._admitted_visits and all(
+                other.current_task is None and other._break_until <= now
+                for other in self._pending_common
+            ):
+                self._start_common_break(now)
+            return
+        if agent._break_until <= now:
+            personal = self._personal_break(agent, window, now)
+            if personal is not None:
+                rest, end = personal
+                if end >= now + rest.remaining or end >= window.end:
+                    rest.remaining = 0.0
+                else:
+                    rest.remaining -= end - now
+                agent._break_until = end
 
     def _notify_boundary(self) -> None:
         self._boundary_event.succeed()

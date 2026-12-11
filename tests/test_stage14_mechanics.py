@@ -1,4 +1,4 @@
-"""Stage 14 tests: hot_pick mechanics, break_policy='zero_cap', and benchmarks.py fixes."""
+"""Stage 14 tests: hot_pick mechanics, staff breaks, and benchmarks.py fixes."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import simpy
 
-from pvzsim.core.fsm import EMPLOYEE_TRANSITIONS
 from pvzsim.experiments.benchmarks import solve_kleinrock_aging, solve_mt_g_infinity
 from pvzsim.model.config import (
     SECONDS_PER_DAY,
@@ -23,6 +22,7 @@ from pvzsim.model.config import (
 from pvzsim.model.entities import Order
 from pvzsim.model.storage import Storage
 from pvzsim.runtime.engine import run
+from pvzsim.runtime.trace import TraceEvent
 
 
 def _make_base_mode_b(
@@ -31,7 +31,6 @@ def _make_base_mode_b(
     open_sec: float = 9.0 * SECONDS_PER_HOUR,
     close_sec: float = 21.0 * SECONDS_PER_HOUR,
     employees: list[EmployeeConfig] | None = None,
-    break_policy: str = "ignore",
     dispatch_policy: str = "non_preemptive_steps",
     flights: list[FlightSchedule] | None = None,
     hot_pick: bool = False,
@@ -96,7 +95,6 @@ def _make_base_mode_b(
             )
         ]
     cfg.staff.employees = employees
-    cfg.staff.break_policy = break_policy
     cfg.staff.dispatch_policy = dispatch_policy
 
     cfg.logistics.delay_dist = DistConfig(family="det", mean=0.0, scv=0.0)
@@ -388,152 +386,28 @@ def test_mode_b_hot_pick_fitting_renege_when_shelf_full_preserves_ks_and_invaria
 
 
 # ---------------------------------------------------------------------------
-# 2. break_policy = "zero_cap" mechanics
+# 2. Scheduled staff breaks
 # ---------------------------------------------------------------------------
 
 
-def test_zero_cap_break_c1_mode_a_entrance_closed_queue_pauses_and_reneges() -> None:
-    """c=1 with break_policy='zero_cap':
-    - Arrivals inside [13:00, 14:00) do not spawn (no BALKED / P_lost).
-    - Queued customers wait across the break or renege if patience expires during break.
-    - ON_BREAK time is tracked and excluded from utilization denominator.
-    """
-    open_sec = 9.0 * 3600
-    close_sec = 21.0 * 3600
-    b_start = 13.0 * 3600
-    b_end = 14.0 * 3600
-
-    def _make_mode_a_cfg(break_policy: str, queue_patience_mean: float) -> ScenarioConfig:
-        cfg = ScenarioConfig.default_ozon()
-        cfg.general.mode = "exogenous_A"
-        cfg.general.horizon_days = 1.0
-        cfg.general.warmup_days = 0.0
-        cfg.arrivals.return_only_share = 0.0
-        cfg.arrivals.p_notready = 0.0
-        cfg.customer.p_fitting = 0.0
-        cfg.customer.p_refusal = 0.0
-        cfg.customer.queue_patience = DistConfig(family="det", mean=queue_patience_mean, scv=0.0)
-        cfg.operations.identify = DistConfig(family="det", mean=10.0, scv=0.0)
-        cfg.operations.search = DistConfig(family="det", mean=10.0, scv=0.0)
-        cfg.operations.handover = DistConfig(family="det", mean=10.0, scv=0.0)  # total = 30s
-        cfg.staff.break_policy = break_policy
-        cfg.staff.employees = [
-            EmployeeConfig(
-                emp_id="E1",
-                name="Solo",
-                shifts=[
-                    ShiftInterval(
-                        start_sec=open_sec,
-                        end_sec=close_sec,
-                        break_start_sec=b_start,
-                        break_end_sec=b_end,
-                    )
-                ],
-            )
-        ]
-        return cfg
-
-    # Explicit arrival times:
-    # 1) 12:59:50 -> served 12:59:50..13:00:20 (overruns break_start by 20s; employee won't drop mid-service!)
-    # 2) 12:59:55 -> queued behind #1! Waits during break [13:00:20, 14:00:00)
-    # 3) 13:10:00 -> inside zero_cap break -> MUST NOT SPAWN
-    # 4) 13:59:59 -> inside zero_cap break -> MUST NOT SPAWN
-    # 5) 14:00:00 -> break ended -> MUST SPAWN
-    arrivals = [
-        b_start - 10.0,
-        b_start - 5.0,
-        b_start + 600.0,
-        b_end - 1.0,
-        b_end,
-    ]
-
-    # Case A: patient queued customer (#2 waits through the break and is served at 14:00:00)
-    res_zc = run(_make_mode_a_cfg("zero_cap", 1e9), seed=42, rep=0, trace_level="full", arrival_times=arrivals)
-    assert res_zc.arrivals_total == 3  # #3 and #4 did not spawn
-    assert res_zc.balked_count == 0
-    assert res_zc.reneged_count == 0
-    assert res_zc.served_count == 3
-    assert res_zc.p_lost == pytest.approx(0.0)
-    assert res_zc.little_queue_diff_full < 1e-6
-    # #2 waited from 12:59:55 to 14:00:00 = 3605s; #5 waited 30s (behind #2)
-    assert res_zc.wq1_mean == pytest.approx((0.0 + 3605.0 + 30.0) / 3.0)
-    # ON_BREAK was [13:00:20, 14:00:00) = 3580s
-    assert res_zc.staff_time_by_state["ON_BREAK"] == pytest.approx(3580.0)
-    # Utilization = 90s busy / (12*3600 - 3580s on_shift_available)
-    assert res_zc.staff_utilization == pytest.approx(90.0 / (12.0 * 3600.0 - 3580.0))
-
-    # Case B: impatient queued customer (#2 has patience 60s -> reneges at 13:00:55 during ON_BREAK!)
-    res_ren = run(_make_mode_a_cfg("zero_cap", 60.0), seed=42, rep=0, trace_level="full", arrival_times=arrivals)
-    assert res_ren.arrivals_total == 3
-    assert res_ren.reneged_count == 1
-    assert res_ren.served_count == 2
-    assert res_ren.little_queue_diff_full < 1e-6
-
-    # Case C: break_policy == "ignore" -> all 5 arrivals spawn, ON_BREAK == 0.0
-    res_ign = run(_make_mode_a_cfg("ignore", 1e9), seed=42, rep=0, arrival_times=arrivals)
-    assert res_ign.arrivals_total == 5
-    assert res_ign.served_count == 5
-    assert res_ign.staff_time_by_state["ON_BREAK"] == pytest.approx(0.0)
+_SHIFT_START = 9.0 * SECONDS_PER_HOUR
+_BREAK_START = 13.0 * SECONDS_PER_HOUR
+_BREAK_END = 14.0 * SECONDS_PER_HOUR
+_SHIFT_END = 21.0 * SECONDS_PER_HOUR
 
 
-def test_zero_cap_break_c1_mode_b_invariants_and_safe_point_yield() -> None:
-    """Mode B with c=1 zero_cap break: yields receive at safe_point, closes entrance, preserves invariants."""
-    open_sec = 9.0 * 3600
-    close_sec = 21.0 * 3600
-    b_start = 13.0 * 3600
-    b_end = 14.0 * 3600
-
-    flights = [
-        # Flight arrives at 12:59:50 -> UNLOAD (20s) finishes at 13:00:10 (>= b_start), yields at safe point!
-        FlightSchedule(flight_id="F1", arrival_sec=b_start - 10.0, cutoff_sec=8.0 * 3600, is_outbound=False),
-    ]
-    emp = EmployeeConfig(
-        emp_id="E1",
-        shifts=[ShiftInterval(start_sec=open_sec, end_sec=close_sec, break_start_sec=b_start, break_end_sec=b_end)],
+def _employee_with_break(
+    emp_id: str = "E1", *, shift_end: float = _SHIFT_END, break_end: float = _BREAK_END
+) -> EmployeeConfig:
+    return EmployeeConfig(
+        emp_id=emp_id,
+        shifts=[ShiftInterval(_SHIFT_START, shift_end, _BREAK_START, break_end)],
     )
-    cfg = _make_base_mode_b(
-        employees=[emp],
-        break_policy="zero_cap",
-        flights=flights,
-        unload_mean=20.0,
-        scan_mean=15.0,
-        shelve_mean=15.0,
-    )
-    # Return visits inside [13:00, 14:00) must NOT spawn; one at 14:05 MUST spawn.
-    ret_times = [b_start + 120.0, b_start + 1800.0, b_end + 300.0]
-    res = run(cfg, seed=7, rep=0, trace_level="full", order_times=[7.0 * 3600], return_visit_times=ret_times)
-
-    assert res.order_conservation_ok is True
-    assert res.little_queue_diff_full < 1e-6
-    assert res.little_dock_diff_full < 1e-6
-    assert res.little_shelf_diff_full < 1e-6
-    # Only the 14:05 return visit + 1 order pickup (outside break) spawned; the two 13:02/13:30 visits did not
-    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(3590.0)  # 13:00:10..14:00:00
-    # Ensure no spawn happened inside [b_start, b_end)
-    assert res.trace_events is not None
-    break_spawns = [
-        ev for ev in res.trace_events
-        if ev.kind == "spawn" and ev.ent.startswith("C:") and b_start <= ev.t < b_end
-    ]
-    assert break_spawns == []
-    # Check yield_safe_point -> start_break -> end_break sequence
-    e1_events = [
-        ev.data.get("event")
-        for ev in res.trace_events
-        if ev.kind == "fsm" and ev.ent == "E:E1"
-    ]
-    assert "start_break" in e1_events
-    assert "end_break" in e1_events
-    assert "yield_safe_point" in e1_events
 
 
-def test_zero_cap_break_c2_single_break_keeps_entrance_open() -> None:
-    """With c=2 where only E1 takes a break, E2 keeps entrance open and serves arrivals in [13:00, 14:00)."""
-    open_sec = 9.0 * 3600
-    close_sec = 21.0 * 3600
-    b_start = 13.0 * 3600
-    b_end = 14.0 * 3600
-
+def _make_mode_a_break_cfg(
+    employees: list[EmployeeConfig], *, queue_patience_sec: float = 60.0
+) -> ScenarioConfig:
     cfg = ScenarioConfig.default_ozon()
     cfg.general.mode = "exogenous_A"
     cfg.general.horizon_days = 1.0
@@ -542,57 +416,333 @@ def test_zero_cap_break_c2_single_break_keeps_entrance_open() -> None:
     cfg.arrivals.p_notready = 0.0
     cfg.customer.p_fitting = 0.0
     cfg.customer.p_refusal = 0.0
+    cfg.customer.balk_gamma = 1e9
+    cfg.customer.queue_patience = DistConfig(family="det", mean=queue_patience_sec, scv=0.0)
     cfg.operations.identify = DistConfig(family="det", mean=10.0, scv=0.0)
     cfg.operations.search = DistConfig(family="det", mean=10.0, scv=0.0)
     cfg.operations.handover = DistConfig(family="det", mean=10.0, scv=0.0)
-    cfg.staff.break_policy = "zero_cap"
-    cfg.staff.employees = [
-        EmployeeConfig(
-            emp_id="E1",
-            shifts=[ShiftInterval(start_sec=open_sec, end_sec=close_sec, break_start_sec=b_start, break_end_sec=b_end)],
-        ),
-        EmployeeConfig(
-            emp_id="E2",
-            shifts=[ShiftInterval(start_sec=open_sec, end_sec=close_sec)],
-        ),
+    cfg.staff.employees = employees
+    return cfg
+
+
+def _visit_spawns(events: list[TraceEvent]) -> list[TraceEvent]:
+    return [ev for ev in events if ev.kind == "spawn" and ev.station == "entrance"]
+
+
+def _visit_outcomes(events: list[TraceEvent]) -> list[tuple[float, str]]:
+    return [
+        (ev.t, ev.data["outcome"])
+        for ev in events
+        if ev.kind == "end" and ev.ent.startswith("C:")
     ]
 
-    arrivals = [b_start + 300.0, b_start + 1800.0]
-    res = run(cfg, seed=1, rep=0, arrival_times=arrivals)
-    assert res.arrivals_total == 2
-    assert res.served_count == 2
-    assert res.wq1_mean == pytest.approx(0.0)
-    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(3600.0)
 
-
-def test_zero_cap_break_ending_at_shift_end_goes_off_shift() -> None:
-    """An employee can go straight from ON_BREAK to OFF_SHIFT at the end of their shift."""
-    open_sec = 9.0 * 3600
-    close_sec = 13.5 * 3600
-    b_start = 13.0 * 3600
-    b_end = close_sec
-
-    cfg = ScenarioConfig.default_ozon()
-    cfg.general.mode = "exogenous_A"
-    cfg.general.horizon_days = 1.0
-    cfg.general.warmup_days = 0.0
-    cfg.staff.break_policy = "zero_cap"
-    cfg.staff.employees = [
-        EmployeeConfig(
-            emp_id="E1",
-            shifts=[ShiftInterval(start_sec=open_sec, end_sec=close_sec, break_start_sec=b_start, break_end_sec=b_end)],
-        )
+def _break_transitions(events: list[TraceEvent], emp_id: str = "E1") -> list[tuple[float, str]]:
+    return [
+        (ev.t, ev.data["to"])
+        for ev in events
+        if ev.kind == "fsm"
+        and ev.ent == f"E:{emp_id}"
+        and "ON_BREAK" in (ev.data.get("from"), ev.data.get("to"))
     ]
 
-    res = run(cfg, seed=1, rep=0, trace_level="full", arrival_times=[])
-    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(1800.0)
+
+def test_common_break_drains_queue_then_takes_full_break() -> None:
+    """Two admitted 30-second visits finish before the break starts at 13:00:50."""
+    cfg = _make_mode_a_break_cfg([_employee_with_break()])
+    first, second = _BREAK_START - 10.0, _BREAK_START - 5.0
+    actual_start, actual_end = _BREAK_START + 50.0, _BREAK_END + 50.0
+    res = run(
+        cfg,
+        trace_level="full",
+        arrival_times=[
+            first,
+            second,
+            _BREAK_START,
+            _BREAK_START + 10.0,
+            _BREAK_START + 600.0,
+            _BREAK_END,
+            actual_end - 1.0,
+            actual_end,
+        ],
+    )
+
     assert res.trace_events is not None
-    e1_fsm = [
-        (ev.t, ev.data.get("from"), ev.data.get("to"), ev.data.get("event"))
-        for ev in res.trace_events
-        if ev.kind == "fsm" and ev.ent == "E:E1"
+    assert [ev.t for ev in _visit_spawns(res.trace_events)] == [first, second, actual_end]
+    assert _visit_outcomes(res.trace_events) == [
+        (_BREAK_START + 20.0, "DONE"), (actual_start, "DONE"), (actual_end + 30.0, "DONE"),
     ]
-    assert (close_sec, "ON_BREAK", "OFF_SHIFT", "end_shift") in e1_fsm
+    assert _break_transitions(res.trace_events) == [(actual_start, "ON_BREAK"), (actual_end, "IDLE")]
+    assert res.arrivals_total == res.served_count == 3
+    assert res.balked_count == res.reneged_count == res.left_at_close_count == 0
+    assert res.p_lost == pytest.approx(0.0)
+    assert res.little_queue_diff_full < 1e-6
+    assert res.wq1_mean == pytest.approx(25.0 / 3.0)
+    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(SECONDS_PER_HOUR)
+    assert res.staff_utilization == pytest.approx(90.0 / (_SHIFT_END - _SHIFT_START - SECONDS_PER_HOUR))
+
+
+def test_common_break_drain_keeps_normal_queue_patience() -> None:
+    cfg = _make_mode_a_break_cfg([_employee_with_break()], queue_patience_sec=15.0)
+    res = run(
+        cfg,
+        trace_level="full",
+        arrival_times=[_BREAK_START - 10.0, _BREAK_START - 5.0, _BREAK_START],
+    )
+
+    assert res.trace_events is not None
+    assert _visit_outcomes(res.trace_events) == [
+        (_BREAK_START + 10.0, "ABANDONED_QUEUE"), (_BREAK_START + 20.0, "DONE"),
+    ]
+    assert _break_transitions(res.trace_events) == [
+        (_BREAK_START + 20.0, "ON_BREAK"), (_BREAK_END + 20.0, "IDLE"),
+    ]
+    assert res.arrivals_total == 2
+    assert res.served_count == res.reneged_count == 1
+    assert res.balked_count == res.left_at_close_count == 0
+    assert res.little_queue_diff_full < 1e-6
+
+
+def test_common_break_waits_for_fitting_and_second_counter_session() -> None:
+    cfg = _make_mode_a_break_cfg([_employee_with_break()])
+    cfg.staff.c_fitting = 1
+    cfg.staff.lock_staff_on_fitting = False
+    cfg.customer.p_fitting = 1.0
+    cfg.operations.fitting = DistConfig(family="det", mean=60.0, scv=0.0)
+    arrival = _BREAK_START - 30.0
+    res = run(cfg, trace_level="full", arrival_times=[arrival, _BREAK_START, _BREAK_START + 30.0])
+
+    assert res.trace_events is not None
+    [visit] = _visit_spawns(res.trace_events)
+    assert visit.t == arrival
+    assert [
+        (ev.t, ev.data["to"])
+        for ev in res.trace_events
+        if ev.kind == "fsm" and ev.ent == visit.ent and ev.data["to"] in {"FITTING", "AT_COUNTER_2"}
+    ] == [(_BREAK_START - 10.0, "FITTING"), (_BREAK_START + 50.0, "AT_COUNTER_2")]
+    assert _visit_outcomes(res.trace_events) == [(_BREAK_START + 60.0, "DONE")]
+    assert _break_transitions(res.trace_events) == [
+        (_BREAK_START + 60.0, "ON_BREAK"), (_BREAK_END + 60.0, "IDLE"),
+    ]
+    assert res.arrivals_total == res.served_count == 1
+    assert res.left_at_close_count == res.balked_count == 0
+    assert res.wq2_mean == pytest.approx(0.0)
+
+
+def test_common_break_yields_receiving_at_safe_point_without_waiting_visits() -> None:
+    """An unload in progress finishes at 13:00:10; scanning resumes after the full break."""
+    actual_start, actual_end = _BREAK_START + 10.0, _BREAK_END + 10.0
+    cfg = _make_base_mode_b(
+        employees=[_employee_with_break()],
+        flights=[FlightSchedule(flight_id="F1", arrival_sec=_BREAK_START - 10.0, cutoff_sec=8.0 * 3600)],
+        unload_mean=20.0,
+        scan_mean=15.0,
+        shelve_mean=15.0,
+    )
+    res = run(
+        cfg,
+        seed=7,
+        trace_level="full",
+        order_times=[7.0 * 3600],
+        return_visit_times=[_BREAK_START, _BREAK_START + 120.0, _BREAK_END, _BREAK_END + 300.0],
+    )
+
+    assert res.trace_events is not None
+    assert _break_transitions(res.trace_events) == [(actual_start, "ON_BREAK"), (actual_end, "IDLE")]
+    assert [
+        ev.t for ev in res.trace_events if ev.kind == "staff_bind" and ev.data["kind"] == "receive"
+    ] == [_BREAK_START - 10.0, actual_end]
+    assert [ev.t for ev in _visit_spawns(res.trace_events) if ev.data["visit_type"] == "return_only"] == [
+        _BREAK_END + 300.0,
+    ]
+    assert res.arrivals_total == res.served_count == 2
+    assert res.balked_count == 0
+    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(SECONDS_PER_HOUR)
+    assert res.order_conservation_ok is True
+    assert res.little_queue_diff_full < 1e-6
+    assert res.little_dock_diff_full < 1e-6
+    assert res.little_shelf_diff_full < 1e-6
+
+
+def test_common_break_waits_for_delivery_and_lets_warehouse_make_it_ready() -> None:
+    flight_arrival = _BREAK_START + 30.0
+    cfg = _make_base_mode_b(
+        employees=[_employee_with_break()],
+        flights=[FlightSchedule(flight_id="F1", arrival_sec=flight_arrival, cutoff_sec=_BREAK_START - 90.0)],
+        p_early_visit=1.0,
+        unload_mean=20.0,
+        scan_mean=15.0,
+        shelve_mean=15.0,
+        search_mean=0.0,
+        handover_mean=0.0,
+    )
+    cfg.customer.wait_policy = "uninformed"
+    # The first session ends before 13:00; only the delivery waiter remains until the flight arrives.
+    visit_window = (_BREAK_START - 60.0, _BREAK_START - 40.0)
+    cfg.arrivals.breaks_sec = list(visit_window)
+    ready_at = flight_arrival + 50.0
+    actual_end = ready_at + SECONDS_PER_HOUR
+    res = run(
+        cfg,
+        trace_level="full",
+        order_times=[_BREAK_START - 120.0],
+        return_visit_times=[_BREAK_START, _BREAK_START + 15.0, _BREAK_END, actual_end],
+    )
+
+    assert res.trace_events is not None
+    pickup, return_visit = _visit_spawns(res.trace_events)
+    assert pickup.data["visit_type"] == "pickup"
+    assert visit_window[0] <= pickup.t < visit_window[1]
+    assert (return_visit.t, return_visit.data["visit_type"]) == (actual_end, "return_only")
+    assert [
+        (ev.t, ev.data["to"])
+        for ev in res.trace_events
+        if ev.kind == "fsm" and ev.ent == pickup.ent and ev.data["to"] in {"WAITING_DELIVERY", "AT_COUNTER_2"}
+    ] == [(pickup.t + 10.0, "WAITING_DELIVERY"), (ready_at, "AT_COUNTER_2")]
+    assert [
+        (ev.t, ev.data["kind"])
+        for ev in res.trace_events
+        if ev.kind == "staff_bind" and ev.data["kind"] in {"receive", "shelve"}
+    ] == [(flight_arrival, "receive"), (flight_arrival + 35.0, "shelve")]
+    assert _visit_outcomes(res.trace_events) == [(ready_at, "DONE"), (actual_end + 30.0, "DONE")]
+    assert _break_transitions(res.trace_events) == [(ready_at, "ON_BREAK"), (actual_end, "IDLE")]
+    # The zero-duration follow-up must resolve before the break, even at the same timestamp.
+    assert [
+        ev.ent for ev in res.trace_events
+        if ev.t == ready_at and (
+            (ev.kind == "end" and ev.ent == pickup.ent)
+            or (ev.kind == "fsm" and ev.ent == "E:E1" and ev.data.get("to") == "ON_BREAK")
+        )
+    ] == [pickup.ent, "E:E1"]
+    assert [ev.t for ev in res.trace_events if ev.ent == "CLOCK" and ev.data.get("signal") == "CLOSE"] == [
+        _SHIFT_END,
+    ]
+    assert res.arrivals_total == res.served_count == 2
+    assert res.left_at_close_count == res.abandoned_wait_count == res.balked_count == 0
+    assert res.w_deliv_mean == pytest.approx(ready_at - (pickup.t + 10.0))
+    assert res.lq_integral == pytest.approx(0.0)
+    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(SECONDS_PER_HOUR)
+    assert res.order_conservation_ok
+    assert res.order_conservation_expected == res.order_conservation_observed == 1
+    assert res.order_state_counts["HANDED_OVER"] == 1
+    assert res.little_queue_diff_full < 1e-6
+    assert res.little_dock_diff_full < 1e-6
+    assert res.little_shelf_diff_full < 1e-6
+
+
+def test_common_break_drain_keeps_pickup_priority_over_earlier_return() -> None:
+    cfg = _make_base_mode_b(
+        employees=[_employee_with_break()],
+        flights=[FlightSchedule(flight_id="F1", arrival_sec=12.0 * 3600, cutoff_sec=8.0 * 3600)],
+        search_mean=10.0,
+        handover_mean=10.0,
+    )
+    # A ready pickup joins behind the second return while the first return still occupies the counter.
+    cfg.arrivals.breaks_sec = [_BREAK_START - 8.0, _BREAK_START - 5.0]
+    cfg.customer.balk_gamma = 1e9
+    res = run(
+        cfg,
+        trace_level="full",
+        order_times=[7.0 * 3600],
+        return_visit_times=[_BREAK_START - 20.0, _BREAK_START - 15.0],
+    )
+
+    assert res.trace_events is not None
+    assert [ev.data["visit_type"] for ev in _visit_spawns(res.trace_events)] == ["return_only", "return_only", "pickup"]
+    assert [
+        (ev.t, ev.data["kind"]) for ev in res.trace_events if ev.kind == "staff_bind" and ev.station == "counter"
+    ] == [
+        (_BREAK_START - 20.0, "return_only"),
+        (_BREAK_START + 10.0, "session_1"),
+        (_BREAK_START + 40.0, "return_only"),
+    ]
+    assert _break_transitions(res.trace_events) == [
+        (_BREAK_START + 70.0, "ON_BREAK"), (_BREAK_END + 70.0, "IDLE"),
+    ]
+    assert res.arrivals_total == res.served_count == 3
+
+
+def test_personal_break_keeps_entrance_open_with_second_operator() -> None:
+    cfg = _make_mode_a_break_cfg(
+        [
+            _employee_with_break(),
+            EmployeeConfig(emp_id="E2", shifts=[ShiftInterval(_SHIFT_START, _SHIFT_END)]),
+        ]
+    )
+    arrivals = [_BREAK_START, _BREAK_START + 300.0, _BREAK_START + 1800.0]
+    res = run(cfg, trace_level="full", arrival_times=arrivals)
+
+    assert res.trace_events is not None
+    assert [ev.t for ev in _visit_spawns(res.trace_events)] == arrivals
+    assert [(ev.t, ev.ent) for ev in res.trace_events if ev.kind == "staff_bind"] == [
+        (t, "E:E2") for t in arrivals
+    ]
+    assert _break_transitions(res.trace_events) == [(_BREAK_START, "ON_BREAK"), (_BREAK_END, "IDLE")]
+    assert res.arrivals_total == res.served_count == 3
+    assert res.wq1_mean == pytest.approx(0.0)
+    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(SECONDS_PER_HOUR)
+
+
+def test_simultaneous_break_drains_visits_before_either_operator_takes_break() -> None:
+    cfg = _make_mode_a_break_cfg([_employee_with_break(), _employee_with_break("E2")])
+    before = [_BREAK_START - 20.0, _BREAK_START - 10.0, _BREAK_START - 5.0]
+    actual_start, actual_end = _BREAK_START + 40.0, _BREAK_END + 40.0
+    res = run(
+        cfg,
+        trace_level="full",
+        arrival_times=[*before, _BREAK_START, _BREAK_START + 30.0, _BREAK_END, actual_end],
+    )
+
+    assert res.trace_events is not None
+    assert [ev.t for ev in _visit_spawns(res.trace_events)] == [*before, actual_end]
+    assert _visit_outcomes(res.trace_events) == [
+        (_BREAK_START + 10.0, "DONE"), (_BREAK_START + 20.0, "DONE"),
+        (actual_start, "DONE"), (actual_end + 30.0, "DONE"),
+    ]
+    for emp_id in ("E1", "E2"):
+        assert _break_transitions(res.trace_events, emp_id) == [(actual_start, "ON_BREAK"), (actual_end, "IDLE")]
+    assert res.arrivals_total == res.served_count == 4
+    assert res.balked_count == res.reneged_count == res.left_at_close_count == 0
+    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(2 * SECONDS_PER_HOUR)
+
+
+def test_staggered_breaks_drain_at_overlap_and_reopen_with_first_returning_operator() -> None:
+    overlap = _BREAK_START + 60.0
+    break_start, reopen = overlap + 30.0, _BREAK_END + 30.0
+    cfg = _make_mode_a_break_cfg(
+        [
+            _employee_with_break(),
+            EmployeeConfig(emp_id="E2", shifts=[ShiftInterval(_SHIFT_START, _SHIFT_END, overlap, _BREAK_END + 60.0)]),
+        ]
+    )
+    before = [overlap - 5.0, overlap - 1.0]
+    res = run(cfg, trace_level="full", arrival_times=[*before, overlap, _BREAK_END, reopen])
+
+    assert res.trace_events is not None
+    assert [ev.t for ev in _visit_spawns(res.trace_events)] == [*before, reopen]
+    assert _visit_outcomes(res.trace_events) == [
+        (overlap + 25.0, "DONE"), (break_start, "DONE"), (reopen + 30.0, "DONE"),
+    ]
+    assert _break_transitions(res.trace_events, "E2") == [
+        (break_start, "ON_BREAK"), (reopen + 60.0, "IDLE"),
+    ]
+    assert res.arrivals_total == res.served_count == 3
+    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(2 * SECONDS_PER_HOUR)
+
+
+def test_break_ending_at_shift_end_goes_off_shift_without_reopening() -> None:
+    close_sec = 13.5 * SECONDS_PER_HOUR
+    cfg = _make_mode_a_break_cfg([_employee_with_break(shift_end=close_sec, break_end=close_sec)])
+    res = run(cfg, trace_level="full", arrival_times=[_BREAK_START, close_sec])
+
+    assert res.trace_events is not None
+    assert _break_transitions(res.trace_events) == [
+        (_BREAK_START, "ON_BREAK"), (close_sec, "OFF_SHIFT"),
+    ]
+    assert _visit_spawns(res.trace_events) == []
+    assert res.arrivals_total == res.balked_count == 0
+    assert res.staff_time_by_state["ON_BREAK"] == pytest.approx(close_sec - _BREAK_START)
+    assert res.overtime_sec == pytest.approx(0.0)
 
 
 # ---------------------------------------------------------------------------

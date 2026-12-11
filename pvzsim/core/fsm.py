@@ -160,6 +160,7 @@ _employee_transitions: dict[tuple[str, str], str] = {
     ("SUSPENDED", "resume_returns"): "PREPARING_RETURNS",
     ("SUSPENDED", "resume_admin"): "ADMIN",
     ("SUSPENDED", "ready"): "IDLE",
+    ("SUSPENDED", "start_break"): "ON_BREAK",
     ("SUSPENDED", "end_shift"): "OFF_SHIFT",
 }
 for _busy in _EMPLOYEE_BUSY_STATES:

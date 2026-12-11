@@ -75,21 +75,13 @@ def test_pvz_app_and_widgets_initialization_smoke() -> None:
         app.withdraw()
         app.update()
 
-        assert len(app.notebook.tabs()) == 3
-        assert app.notebook.tab(app.tab_model, "text") == "Модель и схема"
-        assert app.notebook.tab(app.tab_replay, "text") == "Просмотр прогона (Replay)"
-        assert app.notebook.tab(app.tab_experiments, "text") == "Эксперименты и валидация"
-
+        assert app.main_window.phase == "settings"
         assert isinstance(app.inspector, ConfigInspector)
         assert app.pipeline_canvas is not None
-        assert app.replay_container is not None
-        assert app.experiments_container is not None
-        assert len(app.section_tree.get_children()) >= 6
         assert not app.cget("menu")
         header_buttons = (
             app.main_window.open_button,
             app.main_window.save_button,
-            app.main_window.reset_button,
             app.run_button,
         )
         assert len({button.master for button in header_buttons}) == 1
@@ -131,7 +123,7 @@ def test_model_editors_fit_scroll_view_at_supported_sizes(minimum: bool) -> None
         for section, sub_key, editor in (
             ("general", None, inspector.auto_forms["general"]),
             ("arrivals", None, inspector.rate_curve_editor),
-            ("operations", "return_process", inspector.operation_editor),
+            ("operations", "return_process", None),
             ("customer", None, inspector.auto_forms["customer"]),
             ("customer", "queue_patience", inspector.dist_editors["queue_patience"]),
             ("customer", "delivery_patience", inspector.dist_editors["delivery_patience"]),
@@ -143,6 +135,9 @@ def test_model_editors_fit_scroll_view_at_supported_sizes(minimum: bool) -> None
         ):
             app.select_section(section, sub_key)
             app.update()
+            if section == "operations":
+                editor = inspector.operation_editor
+            assert editor is not None
             assert editor.winfo_ismapped(), (section, sub_key)
             (view,) = (v for v in inspector._scroll_views if v.winfo_ismapped())
             canvas = view._canvas
@@ -186,10 +181,10 @@ def test_mouse_wheel_scrolls_only_the_editor_under_it() -> None:
         editor.cox_entry.event_generate(wheel, **kwargs)
         scroll_position = canvas.yview()[0]
         assert scroll_position > 0.0
-        app.section_tree.event_generate(wheel, **kwargs)
+        app.pipeline_canvas.event_generate(wheel, **kwargs)
         assert canvas.yview()[0] == scroll_position
 
-        last_entry = list(app.inspector.auto_forms["arrivals"].widgets.values())[-1]
+        last_entry = app.inspector.arrival_tables["visit_lag_days_pmf"].rows[-1].widgets[1]
         assert last_entry.winfo_rooty() >= canvas.winfo_rooty() + canvas.winfo_height()
         last_entry.focus_force()
         app.update()
@@ -208,7 +203,6 @@ def test_shift_editor_changes_opening_windows_for_the_selected_weekday() -> None
         app.select_section("staff", sub_key="shifts")
         app.update()
         editor = app.inspector.shift_gantt
-        editor.break_policy_var.set("zero_cap")
         editor.start_hour_var.set("8.5")
         editor.end_hour_var.set("12")
         editor.break_start_hour_var.set("10")
@@ -235,7 +229,10 @@ def test_shift_editor_changes_opening_windows_for_the_selected_weekday() -> None
         ]
         _button_with_text(editor, "Удалить смену").invoke()
         assert len(app.config.staff.employees[0].shifts) == 1
-        assert app.config.staff.employees[0].shifts[0].start_sec == 8.5 * SECONDS_PER_HOUR
+        shift = app.config.staff.employees[0].shifts[0]
+        assert shift.start_sec == 8.5 * SECONDS_PER_HOUR
+        assert (shift.break_start_sec, shift.break_end_sec) == (10 * SECONDS_PER_HOUR, 10.5 * SECONDS_PER_HOUR)
+        assert editor.daily_staff_hours == pytest.approx(5.0 + 3.0 / 7.0)
     finally:
         app.destroy()
 
@@ -355,7 +352,7 @@ def test_inspector_unit_conversion_and_widget_sync() -> None:
         root.destroy()
 
 
-def test_validator_panel_blocks_run_button_on_errors_and_recovers() -> None:
+def test_invalid_configuration_blocks_run_and_recovers(tmp_path: Path) -> None:
     app = PVZApp(config=ScenarioConfig.default_ozon())
     try:
         app.withdraw()
@@ -372,11 +369,8 @@ def test_validator_panel_blocks_run_button_on_errors_and_recovers() -> None:
         assert app.validation_result.is_valid is False
         assert any(iss.code == "GENERAL_HORIZON_NONPOSITIVE" for iss in app.validation_result.errors)
         assert str(app.run_button["state"]) == "disabled"
-        tree_items = [
-            app.validator_panel.tree.item(iid, "values")
-            for iid in app.validator_panel.tree.get_children()
-        ]
-        assert any(row[:2] == ("ERROR", "GENERAL_HORIZON_NONPOSITIVE") for row in tree_items)
+        assert app.main_window._issue_label.cget("text")
+        assert app.main_window.config_errors[0].field == "general.horizon_days"
 
         # Restore the horizon -> run_button becomes active again
         app.inspector.set_field_value("general", "horizon_days", 7.0)
@@ -384,16 +378,22 @@ def test_validator_panel_blocks_run_button_on_errors_and_recovers() -> None:
         assert app.validation_result.is_valid is True
         assert str(app.run_button["state"]) == "normal"
 
-        # Case 2: scv = -1 in DistributionEditor -> error, run_button disabled
+        # Invalid draft stays local and blocks Save/Run instead of reusing the old SCV.
         app.select_section("operations", sub_key="identify")
         op_ed = app.inspector.operation_editor
         op_ed.scv_var.set("-1")
         op_ed._commit_from_ui()
         app.update()
 
-        assert app.validation_result.is_valid is False
-        assert any(iss.code == "DIST_INVALID_SCV" for iss in app.validation_result.errors)
-        assert str(app.run_button["state"]) == "disabled"
+        assert app.inspector.has_pending_changes()
+        assert op_ed.error_var.get()
+        assert app.config.operations.identify.scv == pytest.approx(0.4)
+        assert not app.main_window.start_run()
+        target = tmp_path / "invalid_draft.json"
+        with pytest.raises(ValueError, match="SCV"):
+            app.save_json(target)
+        assert op_ed.scv_var.get() == "-1"
+        assert not target.exists()
 
         # Reset to default Ozon -> recovered and run_button enabled
         app.reset_default_ozon()

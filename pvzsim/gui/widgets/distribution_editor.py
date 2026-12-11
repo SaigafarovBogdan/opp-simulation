@@ -1,57 +1,492 @@
-"""Interactive Tkinter widget for editing DistConfig with live PDF preview."""
+"""Structured editor for duration distributions and their density preview."""
 
 from __future__ import annotations
 
 import copy
-import json
 import math
 import tkinter as tk
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from numbers import Real
 from tkinter import ttk
 from typing import Any
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-from pvzsim.core.distributions import effective_moments, make_sampler, pdf_grid
+from pvzsim.core.distributions import make_sampler
+from pvzsim.gui.widgets._draft import Draft, number_text, parse_integer, parse_number
+from pvzsim.gui.widgets._layout import error_label, note_label, number_fields
 from pvzsim.model.config import DIST_FAMILIES, DistConfig
 
-EDIT_MODES: tuple[tuple[str, str], ...] = (
-    ("mean_scv", "(mean, SCV)"),
-    ("three_point", "3 точки (a, m, b)"),
-    ("params", "Доп. параметры / JSON"),
-)
-THREE_POINT_FAMILIES: tuple[str, ...] = ("pert", "triangular")
+_FAMILY_LABELS = {
+    "det": "Постоянное время", "exp": "Экспоненциальное", "gamma": "Гамма",
+    "erlang": "Эрланг", "lognormal": "Логнормальное", "h2": "Гиперэкспоненциальное H₂",
+    "weibull": "Вейбулл", "pert": "PERT", "triangular": "Треугольное",
+    "normal_pos": "Неотрицательное нормальное", "mix": "Смесь распределений",
+}
+_FAMILY_KEYS = {label: key for key, label in _FAMILY_LABELS.items()}
+_MODES = {"mean_scv": "По среднему и SCV", "three_point": "По трём точкам"}
+_THREE_POINT_FAMILIES = {"pert", "triangular"}
+_POINT_KEYS = (("a", "m", "b"), ("min", "mode", "max"), ("low", "mode", "high"))
+_KNOWN_PARAMS = {
+    "erlang": {"k"}, "weibull": {"k"}, "pert": {"gamma", "shape"},
+    "normal_pos": {"mu", "sd", "sigma", "mode"},
+}
+_NORMAL_MODES = ("Заменять отрицательные нулём", "Перевыбирать отрицательные")
 
 
-def _parse_float(raw: str, label: str) -> float:
-    text = raw.strip().replace(",", ".")
-    if not text:
-        raise ValueError(f"Поле «{label}» не должно быть пустым.")
-    try:
-        val = float(text)
-    except ValueError as exc:
-        raise ValueError(f"Поле «{label}»: ожидается число, получено {raw!r}.") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"Поле «{label}» должно быть конечным числом.")
-    return val
+def _explicit_points(cfg: DistConfig) -> tuple[float, float, float] | None:
+    if cfg.three_point is not None:
+        return cfg.three_point
+    for a, m, b in _POINT_KEYS:
+        if all(key in cfg.params for key in (a, m, b)):
+            return cfg.params[a], cfg.params[m], cfg.params[b]
+    return None
 
 
-def _parse_optional_float(raw: str, label: str) -> float | None:
-    text = raw.strip().replace(",", ".")
-    if not text:
-        return None
-    return _parse_float(text, label)
+def _base_moments(family: str, points: tuple[float, float, float], gamma: float) -> tuple[float, float]:
+    a, m, b = points
+    if family == "triangular":
+        mean = (a + m + b) / 3.0
+        var = ((a - m)**2 + (a - b)**2 + (m - b)**2) / 36.0
+    else:
+        mean = (a + gamma * m + b) / (gamma + 2.0)
+        var = (mean - a) * (b - mean) / (gamma + 3.0)
+    return max(0.0, mean), max(0.0, var / mean**2) if mean > 0 else 0.0
 
 
-def _format_float(value: float | None) -> str:
-    if value is None:
-        return ""
-    return f"{float(value):g}"
+def _component_data(raw: Any) -> tuple[Any, DistConfig]:
+    if isinstance(raw, DistConfig):
+        return 1, raw
+    dist = raw.get("dist")
+    if isinstance(dist, DistConfig):
+        cfg = dist
+    elif isinstance(dist, Mapping):
+        cfg = DistConfig.from_dict(dist)
+    else:
+        cfg = DistConfig.from_dict(raw)
+    return raw.get("weight", 1), cfg
 
 
-class DistributionEditor(ttk.Frame):
-    """Widget for configuring `DistConfig` with mode switching and matplotlib PDF preview."""
+class _DistFields(ttk.Frame):
+    """Distribution inputs; mixture rows reuse the same inputs without additional plots."""
+
+    def __init__(self, master: tk.Misc, *, title: str = "", top_level: bool = False) -> None:
+        super().__init__(master, padding=4 if top_level else (4, 4, 0, 4))
+        self._top_level = top_level
+        self._syncing = False
+        self._config = DistConfig()
+        self._components: list[_ComponentRow] = []
+        self._mix_changed = False
+
+        self.family_var = tk.StringVar(self)
+        self.mode_var = tk.StringVar(self, value="mean_scv")
+        self.mean_var = tk.StringVar(self)
+        self.scv_var = tk.StringVar(self)
+        self.tp_a_var = tk.StringVar(self)
+        self.tp_m_var = tk.StringVar(self)
+        self.tp_b_var = tk.StringVar(self)
+        self.shift_var = tk.StringVar(self)
+        self.trunc_min_var = tk.StringVar(self)
+        self.trunc_max_var = tk.StringVar(self)
+        self.erlang_k_var = tk.StringVar(self)
+        self.weibull_k_var = tk.StringVar(self)
+        self.pert_gamma_var = tk.StringVar(self)
+        self.normal_mu_var = tk.StringVar(self)
+        self.normal_sd_var = tk.StringVar(self)
+        self.normal_mode_var = tk.StringVar(self)
+        self.error_var = tk.StringVar(self)
+        self._point_vars = (self.tp_a_var, self.tp_m_var, self.tp_b_var)
+        self._bounds_vars = (self.shift_var, self.trunc_min_var, self.trunc_max_var)
+        self._params_vars = {
+            "erlang": (self.erlang_k_var,), "weibull": (self.weibull_k_var,),
+            "pert": (self.pert_gamma_var,),
+            "normal_pos": (self.normal_mu_var, self.normal_sd_var, self.normal_mode_var),
+        }
+        self._draft = Draft(
+            self.family_var, self.mode_var, self.mean_var, self.scv_var,
+            *self._point_vars, *self._bounds_vars,
+            *(v for variables in self._params_vars.values() for v in variables),
+        )
+        self._build_fields(title)
+
+    def _build_fields(self, title: str) -> None:
+        self.columnconfigure(0, weight=1)
+        if title:
+            note_label(self, title, anchor="w").grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self._family_label = tk.StringVar(self)
+        family_frame = ttk.Frame(self)
+        family_frame.columnconfigure(1, weight=1)
+        family_frame.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(family_frame, text="Семейство").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.family_combo = ttk.Combobox(
+            family_frame, textvariable=self._family_label, values=list(_FAMILY_KEYS),
+            state="readonly", width=16,
+        )
+        self.family_combo.grid(row=0, column=1, sticky="ew")
+        self.family_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_family_changed())
+
+        self._method_label = tk.StringVar(self)
+        self._method_combo = ttk.Combobox(
+            self, textvariable=self._method_label, values=list(_MODES.values()),
+            state="readonly", width=16,
+        )
+        self._method_combo.bind("<<ComboboxSelected>>", self._on_method_changed)
+        self._method_combo.grid(row=2, column=0, sticky="ew", pady=(0, 4))
+
+        self._mean_frame = ttk.Frame(self)
+        self._mean_frame.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        self.mean_entry, self.scv_entry = number_fields(
+            self._mean_frame, (("Среднее, с", self.mean_var), ("SCV", self.scv_var))
+        )
+        self._points_frame = ttk.Frame(self)
+        self._points_frame.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        self.tp_a_entry, self.tp_m_entry, self.tp_b_entry = number_fields(self._points_frame, (
+            ("Минимум, с", self.tp_a_var), ("Мода, с", self.tp_m_var), ("Максимум, с", self.tp_b_var),
+        ))
+
+        parameter_specs = {
+            "erlang": (("Число фаз k (необяз.)", self.erlang_k_var),),
+            "weibull": (("Форма k (необяз.)", self.weibull_k_var),),
+            "pert": (("Концентрация γ (по умолчанию 4)", self.pert_gamma_var),),
+            "normal_pos": (("Параметр μ, с", self.normal_mu_var), ("Отклонение σ, с", self.normal_sd_var)),
+        }
+        self._param_frames = {}
+        for family, specs in parameter_specs.items():
+            frame = self._param_frames[family] = ttk.Frame(self)
+            frame.grid(row=4, column=0, sticky="ew", pady=(0, 4))
+            number_fields(frame, specs)
+        ttk.Combobox(
+            self._param_frames["normal_pos"], textvariable=self.normal_mode_var,
+            values=_NORMAL_MODES, state="readonly", width=20,
+        ).grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self._hint = tk.StringVar(self)
+        self._hint_label = note_label(self, textvariable=self._hint)
+        self._hint_label.grid(row=5, column=0, sticky="ew", pady=(0, 4))
+
+        self._mix_frame = ttk.Frame(self)
+        self._mix_frame.columnconfigure(0, weight=1)
+        self._mix_frame.grid(row=6, column=0, sticky="ew", pady=(0, 8))
+        note_label(self._mix_frame, "Вес задаёт относительную частоту выбора компонента.").grid(
+            row=0, column=0, sticky="ew"
+        )
+        self._rows_frame = ttk.Frame(self._mix_frame)
+        self._rows_frame.columnconfigure(0, weight=1)
+        self._rows_frame.grid(row=1, column=0, sticky="ew")
+        ttk.Button(self._mix_frame, text="Добавить компонент", command=self.add_component).grid(
+            row=2, column=0, sticky="w", pady=(4, 0)
+        )
+
+        bounds = ttk.Frame(self)
+        bounds.grid(row=7, column=0, sticky="ew")
+        self.shift_entry, self.trunc_min_entry, self.trunc_max_entry = number_fields(bounds, (
+            ("Сдвиг, с", self.shift_var), ("Отсечь ниже, с", self.trunc_min_var),
+            ("Отсечь выше, с", self.trunc_max_var),
+        ))
+        self.error_label = error_label(self, self.error_var, row=8, column=0, pady=(4, 0))
+        self.family_var.trace_add("write", self._family_changed)
+        self.mode_var.trace_add("write", self._mode_changed)
+
+    def _on_family_changed(self) -> None:
+        label = self._family_label.get()
+        self.family_var.set(_FAMILY_KEYS.get(label, label))
+
+    def _family_changed(self, *_args: str) -> None:
+        if self._syncing:
+            return
+        family = self.family_var.get()
+        if family in _THREE_POINT_FAMILIES:
+            if family == self._config.family:
+                self.mode_var.set(self._draft.baseline[1])
+            elif self.mode_var.get() == "mean_scv":
+                self.mode_var.set("three_point")
+        else:
+            self.mode_var.set("mean_scv")
+        self._layout_fields()
+
+    def _on_method_changed(self, _event: tk.Event) -> None:
+        self.mode_var.set(next(key for key, label in _MODES.items() if label == self._method_label.get()))
+
+    def _mode_changed(self, *_args: str) -> None:
+        if not self._syncing:
+            self._layout_fields()
+
+    def _layout_fields(self) -> None:
+        family = self.family_var.get()
+        self._family_label.set(_FAMILY_LABELS.get(family, family))
+        mode = self.mode_var.get()
+        self._method_label.set(_MODES.get(mode, _MODES["mean_scv"]))
+        for frame, show in (
+            (self._method_combo, family in _THREE_POINT_FAMILIES),
+            (self._points_frame, family in _THREE_POINT_FAMILIES and mode == "three_point"),
+            (self._mean_frame, family != "mix" and not (family in _THREE_POINT_FAMILIES and mode == "three_point")),
+            (self._mix_frame, family == "mix"),
+            *((frame, family == key) for key, frame in self._param_frames.items()),
+        ):
+            frame.grid() if show else frame.grid_remove()
+        hint = {
+            "det": "Время постоянно, разброс отсутствует.",
+            "exp": "У экспоненциального распределения SCV равен 1.",
+            "erlang": "Если задано число фаз k, оно определяет SCV = 1/k.",
+            "weibull": "Если задана форма k, она определяет разброс.",
+            "h2": "Для H₂ требуется SCV ≥ 1.",
+            "normal_pos": "Если μ или σ не заданы, ядро вычисляет их по среднему и SCV.",
+        }.get(family, "")
+        if not hint and family != "mix" and mode != "three_point":
+            hint = "SCV = σ²/μ² — относительный разброс длительности."
+        self._hint.set(hint)
+        self._hint_label.grid() if hint else self._hint_label.grid_remove()
+        self.scv_entry.state(["disabled"] if family in ("det", "exp") else ["!disabled"])
+
+    def _set_fields(self, cfg: DistConfig) -> None:
+        self._syncing = True
+        try:
+            self._config = copy.deepcopy(cfg)
+            params = cfg.params
+            points = _explicit_points(cfg) if cfg.family in _THREE_POINT_FAMILIES else None
+            explicit = points is not None
+            if points is None:
+                mean = max(0.0, cfg.mean)
+                spread = mean * 0.5
+                points = (mean - spread, mean, mean + spread)
+            self._draft.load((
+                cfg.family, "three_point" if explicit else "mean_scv",
+                number_text(cfg.mean), number_text(cfg.scv), *(str(v) if v is not None else "" for v in points),
+                number_text(cfg.shift), number_text(cfg.trunc_min), number_text(cfg.trunc_max),
+                str(params.get("k")) if cfg.family == "erlang" and params.get("k") is not None else "",
+                str(params.get("k")) if cfg.family == "weibull" and params.get("k") is not None else "",
+                str(params.get("gamma", params.get("shape"))) if cfg.family == "pert" and ("gamma" in params or "shape" in params) else "",
+                str(params["mu"]) if cfg.family == "normal_pos" and params.get("mu") is not None else "",
+                str(params.get("sd") if params.get("sd") is not None else params["sigma"])
+                if cfg.family == "normal_pos" and any(params.get(k) is not None for k in ("sd", "sigma")) else "",
+                _NORMAL_MODES[cfg.family == "normal_pos" and params.get("mode") == "truncated"],
+            ))
+            for row in self._components:
+                row.destroy()
+            self._components.clear()
+            for raw in cfg.mix_components or ():
+                self._append_component(raw)
+            self._mix_changed = False
+            self.error_var.set("")
+        finally:
+            self._syncing = False
+        self._layout_fields()
+
+    def _append_component(self, raw: Any) -> None:
+        row = _ComponentRow(self._rows_frame, raw, self._remove_component)
+        self._components.append(row)
+        row.grid(row=len(self._components) - 1, column=0, sticky="ew", pady=(4, 0))
+        row.number = len(self._components)
+        row.update_title()
+
+    def add_component(self) -> None:
+        self._append_component({"weight": 1.0, "family": "gamma", "mean": 30.0, "scv": 0.5})
+        self._mix_changed = True
+
+    def _remove_component(self, row: _ComponentRow) -> None:
+        self._components.remove(row)
+        row.destroy()
+        for index, row in enumerate(self._components, 1):
+            row.number = index
+            row.grid_configure(row=index - 1)
+            row.update_title()
+        self._mix_changed = True
+
+    def _active_variables(self) -> tuple[tk.Variable, ...]:
+        family = self.family_var.get()
+        variables = (self.family_var, *self._bounds_vars, *self._params_vars.get(family, ()))
+        if family in _THREE_POINT_FAMILIES and self.mode_var.get() == "three_point":
+            return (*variables, self.mode_var, *self._point_vars)
+        if family != "mix":
+            return (*variables, self.mode_var, self.mean_var, self.scv_var)
+        return variables
+
+    def has_pending_changes(self) -> bool:
+        return any(self._draft.changed(v) for v in self._active_variables()) or (
+            self.family_var.get() == "mix"
+            and (self._mix_changed or any(row.has_pending_changes() for row in self._components))
+        )
+
+    def _read_fields(self) -> DistConfig:
+        cfg = copy.deepcopy(self._config)
+        family = self.family_var.get()
+        if family not in DIST_FAMILIES:
+            raise ValueError(f"Неизвестное семейство: {family!r}.")
+
+        family_changed = family != cfg.family
+        if family_changed:
+            inactive = _KNOWN_PARAMS.get(family, set()) | _KNOWN_PARAMS.get(cfg.family, set())
+            if cfg.family in _THREE_POINT_FAMILIES:
+                inactive |= {name for keys in _POINT_KEYS for name in keys}
+            for key in inactive:
+                cfg.params.pop(key, None)
+            cfg.three_point = None
+        cfg.family = family
+
+        def optional_param(keys: tuple[str, ...], var: tk.StringVar, label: str, *, integer: bool = False) -> None:
+            if family_changed or self._draft.changed(var):
+                for key in keys:
+                    cfg.params.pop(key, None)
+                if var.get().strip():
+                    parser = parse_integer if integer else parse_number
+                    cfg.params[keys[0]] = parser(var.get(), label)
+
+        if family == "erlang":
+            optional_param(("k",), self.erlang_k_var, "Число фаз k", integer=True)
+            if cfg.params.get("k") is not None and (
+                isinstance(cfg.params["k"], bool) or not isinstance(cfg.params["k"], Real)
+                or not float(cfg.params["k"]).is_integer() or cfg.params["k"] < 1
+            ):
+                raise ValueError("Число фаз k должно быть целым и не меньше 1.")
+        elif family == "weibull":
+            optional_param(("k",), self.weibull_k_var, "Форма k")
+            if cfg.params.get("k") is not None and parse_number(cfg.params["k"], "Форма k") <= 0:
+                raise ValueError("Форма k должна быть больше нуля.")
+        elif family == "pert":
+            optional_param(("gamma", "shape"), self.pert_gamma_var, "Концентрация γ")
+        elif family == "normal_pos":
+            optional_param(("mu",), self.normal_mu_var, "Параметр μ")
+            optional_param(("sd", "sigma"), self.normal_sd_var, "Отклонение σ")
+            if family_changed or self._draft.changed(self.normal_mode_var):
+                if self.normal_mode_var.get() == _NORMAL_MODES[1]:
+                    cfg.params["mode"] = "truncated"
+                else:
+                    cfg.params.pop("mode", None)
+
+        for name, var, label in (
+            ("shift", self.shift_var, "Сдвиг"), ("trunc_min", self.trunc_min_var, "Отсечь ниже"),
+            ("trunc_max", self.trunc_max_var, "Отсечь выше"),
+        ):
+            if self._draft.changed(var):
+                setattr(cfg, name, parse_number(var.get(), label) if var.get().strip() else (0.0 if name == "shift" else None))
+            val = getattr(cfg, name)
+            if self._top_level and val is not None and val < 0:
+                raise ValueError(f"«{label}»: значение не может быть отрицательным.")
+
+        if family == "mix":
+            if not self._components:
+                raise ValueError("Добавьте хотя бы один компонент смеси.")
+            cfg.mix_components = [row.read() for row in self._components]
+            return cfg
+
+        if family in _THREE_POINT_FAMILIES and self.mode_var.get() == "three_point":
+            if (family_changed or self._draft.changed(self.mode_var) or any(
+                self._draft.changed(v) for v in (*self._point_vars, self.pert_gamma_var)
+            )):
+                a, m, b = (
+                    parse_number(v.get(), label)
+                    for v, label in zip(self._point_vars, ("Минимум", "Мода", "Максимум"))
+                )
+                if not a <= m <= b:
+                    raise ValueError("Требуется минимум ≤ мода ≤ максимум.")
+                cfg.three_point = a, m, b
+                gamma = parse_number(cfg.params.get("gamma", cfg.params.get("shape", 4)), "Концентрация γ")
+                if gamma <= 0:
+                    raise ValueError("Концентрация γ должна быть больше нуля.")
+                cfg.mean, cfg.scv = _base_moments(family, cfg.three_point, gamma)
+        else:
+            if family in _THREE_POINT_FAMILIES and self._draft.changed(self.mode_var):
+                cfg.three_point = None
+                for keys in _POINT_KEYS:
+                    for key in keys:
+                        cfg.params.pop(key, None)
+            if self._draft.changed(self.mean_var) or self._draft.changed(self.mode_var):
+                cfg.mean = parse_number(self.mean_var.get(), "Среднее")
+            if family in ("exp", "det") and family_changed:
+                cfg.scv = float(family == "exp")
+            elif family not in ("exp", "det") and (self._draft.changed(self.scv_var) or self._draft.changed(self.mode_var)):
+                cfg.scv = parse_number(self.scv_var.get(), "SCV")
+        if cfg.mean < 0 or cfg.scv < 0:
+            raise ValueError("Среднее и SCV не могут быть отрицательными.")
+        return cfg
+
+    def _accept_fields(self, cfg: DistConfig) -> None:
+        self._config = copy.deepcopy(cfg)
+        self._draft.accept()
+        if cfg.family == "mix":
+            for row, raw in zip(self._components, cfg.mix_components or ()):
+                row.accept(raw)
+            self._mix_changed = False
+        self.error_var.set("")
+
+
+class _ComponentRow(ttk.Frame):
+    def __init__(self, master: tk.Misc, raw: Any, on_remove: Callable[[_ComponentRow], None]) -> None:
+        super().__init__(master, padding=(0, 4, 0, 0), style="Surface.TFrame")
+        self.columnconfigure(0, weight=1)
+        self.original = copy.deepcopy(raw)
+        self.number = 0
+        weight, cfg = _component_data(raw)
+        header = ttk.Frame(self)
+        header.columnconfigure(0, weight=1)
+        header.grid(row=0, column=0, sticky="ew")
+        self._title = tk.StringVar(self)
+        note_label(header, textvariable=self._title).grid(row=0, column=0, columnspan=3, sticky="ew")
+        self.weight_var = tk.StringVar(self, value="" if weight is None else str(weight))
+        self._draft = Draft(self.weight_var)
+        ttk.Label(header, text="Вес").grid(row=1, column=0, sticky="w")
+        ttk.Entry(header, textvariable=self.weight_var, width=7, font="TkFixedFont").grid(
+            row=1, column=0, sticky="e", padx=(32, 4)
+        )
+        self._toggle_button = ttk.Button(header, text="Настроить", command=self._toggle)
+        self._toggle_button.grid(row=1, column=1, padx=(0, 4))
+        ttk.Button(header, text="Удалить", command=lambda: on_remove(self)).grid(row=1, column=2)
+        self._fields = _DistFields(self)
+        self._fields.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self._fields._set_fields(cfg)
+        self._fields.grid_remove()
+        self._fields.family_var.trace_add("write", self.update_title)
+
+    def _toggle(self) -> None:
+        if self._fields.winfo_manager():
+            self._fields.grid_remove()
+            self._toggle_button.configure(text="Настроить")
+        else:
+            self._fields.grid()
+            self._toggle_button.configure(text="Свернуть")
+
+    def update_title(self, *_args: str) -> None:
+        family = self._fields.family_var.get()
+        self._title.set(f"{self.number}. {_FAMILY_LABELS.get(family, family)}")
+
+    def has_pending_changes(self) -> bool:
+        return self._draft.changed() or self._fields.has_pending_changes()
+
+    def read(self) -> Any:
+        if not self.has_pending_changes():
+            return copy.deepcopy(self.original)
+        try:
+            weight = parse_number(self.weight_var.get(), "Вес")
+            if weight < 0:
+                raise ValueError("Вес не может быть отрицательным.")
+            if not self._fields.has_pending_changes() and isinstance(self.original, Mapping):
+                return {**copy.deepcopy(self.original), "weight": weight}
+            cfg = self._fields._read_fields()
+            if isinstance(self.original, Mapping):
+                source = copy.deepcopy(dict(self.original))
+                if source.get("dist") is None:
+                    source.update(cfg.to_dict())
+                    source.pop("unit", None)
+                else:
+                    source["dist"] = cfg.to_dict(external_units=True)
+                    source.pop("unit", None)
+                return {**source, "weight": weight}
+            return {"weight": weight, "dist": cfg.to_dict()}
+        except (ValueError, TypeError, OverflowError) as exc:
+            self._fields.error_var.set(str(exc))
+            if not self._fields.winfo_manager():
+                self._toggle()
+            raise ValueError(f"Компонент {self.number}: {exc}") from exc
+
+    def accept(self, raw: Any) -> None:
+        self.original = copy.deepcopy(raw)
+        self._draft.accept()
+        _, cfg = _component_data(raw)
+        self._fields._accept_fields(cfg)
+
+
+class DistributionEditor(_DistFields):
+    """Edit a DistConfig with a density preview and a non-destructive draft."""
 
     def __init__(
         self,
@@ -61,412 +496,117 @@ class DistributionEditor(ttk.Frame):
         title: str = "",
         on_change: Callable[[DistConfig], None] | None = None,
     ) -> None:
-        super().__init__(master, padding=6)
+        super().__init__(master, title=title, top_level=True)
         self._on_change = on_change
-        self._title = title
-        self._config: DistConfig = copy.deepcopy(dist_cfg) if dist_cfg is not None else DistConfig()
-        self._syncing = False
+        self.moments_var = tk.StringVar(self)
+        self.apply_btn = ttk.Button(self, text="Обновить график", command=self._commit_from_ui)
+        self.apply_btn.grid(row=9, column=0, sticky="w", pady=(8, 4))
+        self.moments_label = note_label(self, textvariable=self.moments_var)
+        self.moments_label.grid(row=10, column=0, sticky="ew")
 
-        self.mode_var = tk.StringVar(value="mean_scv")
-        self.family_var = tk.StringVar(value=self._config.family)
-        self.mean_var = tk.StringVar(value=_format_float(self._config.mean))
-        self.scv_var = tk.StringVar(value=_format_float(self._config.scv))
-        self.tp_a_var = tk.StringVar(value="0")
-        self.tp_m_var = tk.StringVar(value="0")
-        self.tp_b_var = tk.StringVar(value="0")
-        self.shift_var = tk.StringVar(value=_format_float(self._config.shift))
-        self.trunc_min_var = tk.StringVar(value=_format_float(self._config.trunc_min))
-        self.trunc_max_var = tk.StringVar(value=_format_float(self._config.trunc_max))
-        self.params_var = tk.StringVar(value="{}")
-        self.moments_var = tk.StringVar(value="E[X]: — | SCV[X]: —")
-        self.error_var = tk.StringVar(value="")
-
-        self._build_ui()
-        self.set_config(self._config)
-
-    def _build_ui(self) -> None:
-        self.columnconfigure(0, weight=1)
-
-        row_idx = 0
-        if self._title:
-            title_lbl = ttk.Label(self, text=self._title, font=("TkDefaultFont", 10, "bold"))
-            title_lbl.grid(row=row_idx, column=0, sticky="w", pady=(0, 4))
-            row_idx += 1
-
-        mode_frame = ttk.LabelFrame(self, text="Режим задания", padding=4)
-        mode_frame.grid(row=row_idx, column=0, sticky="ew", pady=(0, 4))
-        row_idx += 1
-        for idx, (mode_key, mode_label) in enumerate(EDIT_MODES):
-            rb = ttk.Radiobutton(
-                mode_frame,
-                text=mode_label,
-                value=mode_key,
-                variable=self.mode_var,
-                command=self._on_mode_switched,
-            )
-            rb.grid(row=0, column=idx, padx=(0, 10), sticky="w")
-
-        family_frame = ttk.Frame(self)
-        family_frame.grid(row=row_idx, column=0, sticky="ew", pady=(0, 4))
-        family_frame.columnconfigure(1, weight=1)
-        row_idx += 1
-
-        ttk.Label(family_frame, text="Семейство:").grid(row=0, column=0, sticky="w", padx=(0, 6))
-        self.family_combo = ttk.Combobox(
-            family_frame,
-            textvariable=self.family_var,
-            values=DIST_FAMILIES,
-            state="readonly",
-            width=18,
-        )
-        self.family_combo.grid(row=0, column=1, sticky="w")
-        self.family_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_family_changed())
-
-        self.apply_btn = ttk.Button(
-            family_frame,
-            text="Применить / Обновить",
-            command=self._commit_from_ui,
-        )
-        self.apply_btn.grid(row=0, column=2, sticky="e", padx=(8, 0))
-
-        self.dynamic_frame = ttk.Frame(self)
-        self.dynamic_frame.grid(row=row_idx, column=0, sticky="ew", pady=(0, 4))
-        self.dynamic_frame.columnconfigure(0, weight=1)
-        row_idx += 1
-
-        # Sub-frame 1: (mean, SCV)
-        self._mean_scv_frame = ttk.LabelFrame(self.dynamic_frame, text="Моменты (базовые)", padding=4)
-        self._mean_scv_frame.columnconfigure(1, weight=1)
-        self._mean_scv_frame.columnconfigure(3, weight=1)
-
-        ttk.Label(self._mean_scv_frame, text="Среднее (сек):").grid(row=0, column=0, sticky="w", padx=(0, 4))
-        self.mean_entry = ttk.Entry(self._mean_scv_frame, textvariable=self.mean_var, width=12)
-        self.mean_entry.grid(row=0, column=1, sticky="ew", padx=(0, 10))
-        ttk.Label(self._mean_scv_frame, text="SCV (c²):").grid(row=0, column=2, sticky="w", padx=(0, 4))
-        self.scv_entry = ttk.Entry(self._mean_scv_frame, textvariable=self.scv_var, width=12)
-        self.scv_entry.grid(row=0, column=3, sticky="ew")
-
-        # Sub-frame 2: three-point (a, m, b)
-        self._three_point_frame = ttk.LabelFrame(
-            self.dynamic_frame, text="Трёхточечная оценка (сек)", padding=4
-        )
-        for col in (1, 3, 5):
-            self._three_point_frame.columnconfigure(col, weight=1)
-
-        ttk.Label(self._three_point_frame, text="a (min):").grid(row=0, column=0, sticky="w", padx=(0, 4))
-        self.tp_a_entry = ttk.Entry(self._three_point_frame, textvariable=self.tp_a_var, width=9)
-        self.tp_a_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
-        ttk.Label(self._three_point_frame, text="m (mode):").grid(row=0, column=2, sticky="w", padx=(0, 4))
-        self.tp_m_entry = ttk.Entry(self._three_point_frame, textvariable=self.tp_m_var, width=9)
-        self.tp_m_entry.grid(row=0, column=3, sticky="ew", padx=(0, 8))
-        ttk.Label(self._three_point_frame, text="b (max):").grid(row=0, column=4, sticky="w", padx=(0, 4))
-        self.tp_b_entry = ttk.Entry(self._three_point_frame, textvariable=self.tp_b_var, width=9)
-        self.tp_b_entry.grid(row=0, column=5, sticky="ew")
-
-        # Sub-frame 3: extra params + mix_components JSON
-        self._params_frame = ttk.LabelFrame(
-            self.dynamic_frame, text="Доп. параметры (JSON)", padding=4
-        )
-        self._params_frame.columnconfigure(1, weight=1)
-        ttk.Label(self._params_frame, text="params:").grid(row=0, column=0, sticky="w", padx=(0, 4))
-        self.params_entry = ttk.Entry(self._params_frame, textvariable=self.params_var)
-        self.params_entry.grid(row=0, column=1, sticky="ew", pady=(0, 4))
-        ttk.Label(self._params_frame, text="mix_components:").grid(row=1, column=0, sticky="nw", padx=(0, 4))
-        self.mix_text = tk.Text(self._params_frame, height=4, width=36, wrap="word")
-        self.mix_text.grid(row=1, column=1, sticky="ew")
-
-        # Wrapper frame: shift, trunc_min, trunc_max
-        wrap_frame = ttk.LabelFrame(self, text="Обёртки (сек)", padding=4)
-        wrap_frame.grid(row=row_idx, column=0, sticky="ew", pady=(0, 4))
-        row_idx += 1
-        for col in (1, 3, 5):
-            wrap_frame.columnconfigure(col, weight=1)
-
-        ttk.Label(wrap_frame, text="shift:").grid(row=0, column=0, sticky="w", padx=(0, 4))
-        self.shift_entry = ttk.Entry(wrap_frame, textvariable=self.shift_var, width=9)
-        self.shift_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
-        ttk.Label(wrap_frame, text="trunc_min:").grid(row=0, column=2, sticky="w", padx=(0, 4))
-        self.trunc_min_entry = ttk.Entry(wrap_frame, textvariable=self.trunc_min_var, width=9)
-        self.trunc_min_entry.grid(row=0, column=3, sticky="ew", padx=(0, 8))
-        ttk.Label(wrap_frame, text="trunc_max:").grid(row=0, column=4, sticky="w", padx=(0, 4))
-        self.trunc_max_entry = ttk.Entry(wrap_frame, textvariable=self.trunc_max_var, width=9)
-        self.trunc_max_entry.grid(row=0, column=5, sticky="ew")
-
-        # Effective moments & error banner
-        self.moments_label = ttk.Label(
-            self, textvariable=self.moments_var, font=("TkDefaultFont", 9, "bold")
-        )
-        self.moments_label.grid(row=row_idx, column=0, sticky="w", pady=(2, 2))
-        row_idx += 1
-
-        self.error_label = ttk.Label(
-            self, textvariable=self.error_var, foreground="#b00020", wraplength=420
-        )
-        self.error_label.grid(row=row_idx, column=0, sticky="w", pady=(0, 4))
-        row_idx += 1
-
-        # Matplotlib PDF preview canvas
-        plot_frame = ttk.Frame(self)
-        plot_frame.grid(row=row_idx, column=0, sticky="nsew")
-        self.rowconfigure(row_idx, weight=1)
-        plot_frame.columnconfigure(0, weight=1)
-        plot_frame.rowconfigure(0, weight=1)
-
-        self.figure = Figure(figsize=(4.4, 2.2), dpi=96)
+        plot = ttk.Frame(self, height=220)
+        plot.grid(row=11, column=0, sticky="nsew", pady=(4, 0))
+        plot.grid_propagate(False)
+        plot.columnconfigure(0, weight=1)
+        plot.rowconfigure(0, weight=1)
+        self.figure = Figure(figsize=(3.6, 2.3), dpi=96, facecolor="#FFFFFF")
         self.ax = self.figure.add_subplot(111)
-        self.canvas = FigureCanvasTkAgg(self.figure, master=plot_frame)
+        self.canvas = FigureCanvasTkAgg(self.figure, master=plot)
         self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
-
         for entry in (
-            self.mean_entry,
-            self.scv_entry,
-            self.tp_a_entry,
-            self.tp_m_entry,
-            self.tp_b_entry,
-            self.params_entry,
-            self.shift_entry,
-            self.trunc_min_entry,
-            self.trunc_max_entry,
+            self.mean_entry, self.scv_entry, self.tp_a_entry, self.tp_m_entry, self.tp_b_entry,
+            self.shift_entry, self.trunc_min_entry, self.trunc_max_entry,
         ):
             entry.bind("<Return>", lambda _e: self._commit_from_ui())
-            entry.bind("<FocusOut>", lambda _e: self._commit_from_ui())
+        self.set_config(dist_cfg if dist_cfg is not None else DistConfig())
 
-    def _layout_mode_frames(self) -> None:
-        self._mean_scv_frame.grid_forget()
-        self._three_point_frame.grid_forget()
-        self._params_frame.grid_forget()
-
-        mode = self.mode_var.get()
-        if mode == "three_point":
-            self._three_point_frame.grid(row=0, column=0, sticky="ew")
-        elif mode == "params":
-            self._mean_scv_frame.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-            self._params_frame.grid(row=1, column=0, sticky="ew")
-        else:
-            self._mean_scv_frame.grid(row=0, column=0, sticky="ew")
-
-    def _infer_mode_for_config(self, cfg: DistConfig) -> str:
-        if cfg.family in THREE_POINT_FAMILIES and cfg.three_point is not None:
-            return "three_point"
-        if cfg.family == "mix" or bool(cfg.mix_components) or bool(cfg.params):
-            if cfg.family in ("erlang", "normal_pos") and not cfg.mix_components and len(cfg.params) <= 1:
-                return "mean_scv"
-            return "params"
-        return "mean_scv"
-
-    def _populate_three_point_defaults(self, cfg: DistConfig) -> None:
-        if cfg.three_point is not None and len(cfg.three_point) == 3:
-            a, m, b = cfg.three_point
-        else:
-            m = max(0.0, float(cfg.mean))
-            spread = m * 0.5 if m > 0.0 else 1.0
-            a = max(0.0, m - spread)
-            b = m + spread
-        self.tp_a_var.set(_format_float(a))
-        self.tp_m_var.set(_format_float(m))
-        self.tp_b_var.set(_format_float(b))
-
-    def _on_mode_switched(self) -> None:
-        if self._syncing:
-            return
-        mode = self.mode_var.get()
-        if mode == "three_point" and self.family_var.get() not in THREE_POINT_FAMILIES:
-            self.family_var.set("pert")
-            self._populate_three_point_defaults(self._config)
-        self._layout_mode_frames()
-        self._commit_from_ui()
-
-    def _on_family_changed(self) -> None:
-        if self._syncing:
-            return
-        fam = self.family_var.get()
-        if fam in THREE_POINT_FAMILIES and self.mode_var.get() != "three_point":
-            self.mode_var.set("three_point")
-            self._populate_three_point_defaults(self._config)
-            self._layout_mode_frames()
-        elif fam == "mix" and self.mode_var.get() != "params":
-            self.mode_var.set("params")
-            self._layout_mode_frames()
-        self._commit_from_ui()
-
-    def set_config(self, dist_cfg: DistConfig) -> None:
-        """Populate the widget from a `DistConfig` and refresh preview without firing `on_change`."""
+    def set_config(self, dist_cfg: DistConfig, *, preserve_pending: bool = False) -> None:
         if not isinstance(dist_cfg, DistConfig):
             raise TypeError(f"dist_cfg must be DistConfig, got {type(dist_cfg).__name__}")
-        self._syncing = True
-        try:
-            self._config = copy.deepcopy(dist_cfg)
-            mode = self._infer_mode_for_config(self._config)
-            self.mode_var.set(mode)
-            self.family_var.set(self._config.family)
-            self.mean_var.set(_format_float(self._config.mean))
-            self.scv_var.set(_format_float(self._config.scv))
-            self._populate_three_point_defaults(self._config)
-            self.shift_var.set(_format_float(self._config.shift))
-            self.trunc_min_var.set(_format_float(self._config.trunc_min))
-            self.trunc_max_var.set(_format_float(self._config.trunc_max))
-            self.params_var.set(json.dumps(self._config.params or {}, ensure_ascii=False))
-            self.mix_text.delete("1.0", tk.END)
-            if self._config.mix_components:
-                self.mix_text.insert(
-                    "1.0",
-                    json.dumps(self._config.mix_components, ensure_ascii=False, indent=2),
-                )
-            else:
-                self.mix_text.insert("1.0", "[]")
-            self._layout_mode_frames()
-        finally:
-            self._syncing = False
+        if preserve_pending and (self.has_pending_changes() or dist_cfg == self._config):
+            return
+        self._set_fields(dist_cfg)
         self.refresh_preview()
 
-    def _build_config_from_inputs(self) -> DistConfig:
-        mode = self.mode_var.get()
-        family = self.family_var.get().strip() or "gamma"
-
-        shift = _parse_float(self.shift_var.get() or "0", "shift")
-        trunc_min = _parse_optional_float(self.trunc_min_var.get(), "trunc_min")
-        trunc_max = _parse_optional_float(self.trunc_max_var.get(), "trunc_max")
-
-        raw_params = self.params_var.get().strip()
-        if raw_params:
-            parsed_params = json.loads(raw_params)
-            if not isinstance(parsed_params, dict):
-                raise ValueError("params должен быть JSON-объектом {...}.")
-            params: dict[str, Any] = dict(parsed_params)
-        else:
-            params = {}
-
-        raw_mix = self.mix_text.get("1.0", tk.END).strip()
-        if raw_mix:
-            parsed_mix = json.loads(raw_mix)
-            if not isinstance(parsed_mix, list):
-                raise ValueError("mix_components должен быть JSON-массивом [...].")
-            mix_components: list[dict[str, Any]] | None = [dict(c) for c in parsed_mix]
-        else:
-            mix_components = []
-
-        if mode == "three_point":
-            if family not in THREE_POINT_FAMILIES:
-                family = "pert"
-            a = _parse_float(self.tp_a_var.get(), "a (min)")
-            m = _parse_float(self.tp_m_var.get(), "m (mode)")
-            b = _parse_float(self.tp_b_var.get(), "b (max)")
-            three_point: tuple[float, float, float] | None = (a, m, b)
-            gamma_pert = float(params.get("gamma", params.get("shape", 4.0)))
-            if family == "triangular":
-                mean = (a + m + b) / 3.0
-                var = (a * a + m * m + b * b - a * m - a * b - m * b) / 18.0
-            else:
-                mean = (a + gamma_pert * m + b) / (gamma_pert + 2.0)
-                var = (mean - a) * (b - mean) / (gamma_pert + 3.0) if b > a else 0.0
-            scv = (var / (mean * mean)) if mean > 0.0 else 0.0
-        else:
-            mean = _parse_float(self.mean_var.get(), "Среднее")
-            scv = _parse_float(self.scv_var.get(), "SCV")
-            three_point = None
-
-        return DistConfig(
-            family=family,
-            mean=mean,
-            scv=scv,
-            shift=shift,
-            trunc_min=trunc_min,
-            trunc_max=trunc_max,
-            params=params,
-            three_point=three_point,
-            mix_components=mix_components,
-        )
-
     def get_config(self) -> DistConfig:
-        """Build and return the current `DistConfig` from widget fields."""
-        cfg = self._build_config_from_inputs()
-        self._config = cfg
-        return copy.deepcopy(cfg)
+        """Validate and return the displayed distribution without accepting the draft."""
+        try:
+            cfg = self._read_fields()
+            moments = make_sampler(cfg).effective_moments()
+            if not all(math.isfinite(v) for v in moments) or moments[0] < 0:
+                raise ValueError("Моменты длительности должны быть конечными, среднее — неотрицательным.")
+        except (ValueError, TypeError, ArithmeticError, RuntimeError) as exc:
+            self.error_var.set(str(exc))
+            self._render_error_plot()
+            raise ValueError(str(exc)) from exc
+        self.error_var.set("")
+        return cfg
+
+    def accept_config(self, cfg: DistConfig) -> None:
+        self._accept_fields(cfg)
+        self._draw_preview(cfg)
 
     def _commit_from_ui(self) -> None:
         if self._syncing:
             return
         try:
-            cfg = self._build_config_from_inputs()
-        except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            self.error_var.set(f"Ошибка ввода: {exc}")
-            self._render_error_plot(str(exc))
+            cfg = self.get_config()
+        except ValueError:
             return
+        changed = self._config != cfg
+        self.accept_config(cfg)
+        if changed and self._on_change is not None:
+            self._on_change(cfg)
 
-        self._config = cfg
-        self.refresh_preview()
-        if self._on_change is not None:
-            self._on_change(copy.deepcopy(cfg))
-
-    def _render_error_plot(self, message: str) -> None:
-        self.moments_var.set("E[X]: — | SCV[X]: —")
+    def _render_error_plot(self) -> None:
+        self.moments_var.set("")
         self.ax.clear()
-        self.ax.text(
-            0.5,
-            0.5,
-            f"Невалидное распределение\n{message}",
-            ha="center",
-            va="center",
-            transform=self.ax.transAxes,
-            fontsize=8.5,
-            color="#b00020",
-            wrap=True,
-        )
-        self.ax.set_xticks([])
-        self.ax.set_yticks([])
-        self.figure.tight_layout()
+        self.ax.set_axis_off()
+        self.ax.text(0.5, 0.5, "График недоступен", ha="center", va="center",
+                     transform=self.ax.transAxes, color="#475569", fontsize=9)
         self.canvas.draw_idle()
 
     def refresh_preview(self) -> None:
-        """Recompute `effective_moments` and redraw the `pdf_grid` matplotlib preview."""
+        """Recompute moments and redraw the density for the current draft."""
         try:
-            cfg = self._build_config_from_inputs()
-            self._config = cfg
-        except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            self.error_var.set(f"Ошибка ввода: {exc}")
-            self._render_error_plot(str(exc))
+            cfg = self.get_config()
+        except ValueError:
             return
+        self._draw_preview(cfg)
 
+    def _draw_preview(self, cfg: DistConfig) -> None:
         try:
             sampler = make_sampler(cfg)
-            eff_mean, eff_scv, _ = effective_moments(cfg)
-            x_grid, y_grid = pdf_grid(cfg, n_points=200)
-            # Verify sampler is completely valid
-            _ = sampler
-        except Exception as exc:  # noqa: BLE001 — keep Tkinter alive on invalid DistConfig
-            self.error_var.set(f"Ошибка параметров: {exc}")
-            self._render_error_plot(str(exc))
+            mean, scv, _ = sampler.effective_moments()
+            grid_x, grid_y = sampler.pdf_grid(n_points=175)
+        except (ValueError, TypeError, ArithmeticError, RuntimeError) as exc:
+            self.error_var.set(f"Не удалось построить плотность: {exc}")
+            self._render_error_plot()
             return
 
-        self.error_var.set("")
-        eff_sd = eff_mean * math.sqrt(max(0.0, eff_scv))
-        self.moments_var.set(
-            f"E[X] = {eff_mean:.2f} с | SCV[X] = {eff_scv:.3f} | SD = {eff_sd:.2f} с"
-        )
-
+        self.moments_var.set(f"Среднее {mean:.2f} с · SCV {scv:.3g} · σ {mean * math.sqrt(max(0.0, scv)):.2f} с")
         self.ax.clear()
-        if eff_scv == 0.0:
-            self.ax.axvline(eff_mean, color="#1f77b4", linewidth=2.4, label=f"Det({eff_mean:.2f})")
-            span = max(1.0, 0.1 * abs(eff_mean))
-            self.ax.set_xlim(eff_mean - span, eff_mean + span)
-            self.ax.set_ylim(0.0, 1.1)
-            self.ax.set_ylabel("Масса")
+        self.ax.set_axis_on()
+        if scv == 0.0:
+            self.ax.axvline(mean, color="#2563EB", linewidth=2)
+            self.ax.set_xlim(grid_x[0], grid_x[-1])
+            self.ax.set_ylim(0.0, 1.05)
+            self.ax.set_ylabel("Вероятность")
         else:
-            self.ax.plot(x_grid, y_grid, color="#1f77b4", linewidth=1.8, label=cfg.family)
-            self.ax.fill_between(x_grid, 0.0, y_grid, color="#1f77b4", alpha=0.18)
-            self.ax.axvline(
-                eff_mean,
-                color="#d62728",
-                linestyle="--",
-                linewidth=1.2,
-                label=f"E[X]={eff_mean:.1f}",
-            )
-            self.ax.set_ylabel("f(t)")
+            self.ax.plot(grid_x, grid_y, color="#2563EB", linewidth=1.8)
+            self.ax.fill_between(grid_x, 0, grid_y, color="#2563EB", alpha=0.12)
+            self.ax.axvline(mean, color="#475569", linestyle="--", linewidth=1)
+            self.ax.set_ylabel("Плотность, 1/с")
 
-        self.ax.set_xlabel("t, сек")
-        self.ax.grid(True, linestyle=":", alpha=0.5)
-        self.ax.legend(loc="upper right", fontsize=8, frameon=True)
-        self.figure.tight_layout()
+        self.ax.set_xlabel("Длительность, с")
+        self.ax.tick_params(axis="both", labelsize=8, colors="#475569", length=2)
+        self.ax.grid(axis="y", color="#E2E8F0", linewidth=0.7)
+        self.ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            self.ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            self.ax.spines[side].set_color("#E2E8F0")
+        self.figure.subplots_adjust(left=0.20, right=0.97, bottom=0.22, top=0.96)
         self.canvas.draw_idle()
 
 

@@ -401,6 +401,7 @@ class ModeASimulation:
                 now,
                 station="counter",
             )
+            self.pool.resolve_visit(customer.entity_id)
             wq1 = max(0.0, float(customer.t_start_1 or now) - customer.arrival_time)
             first_start = customer.t_start_1 if customer.t_start_1 is not None else now
             first_end = customer.t_end_1 if customer.t_end_1 is not None else first_start
@@ -528,6 +529,7 @@ class ModeASimulation:
             if customer.is_not_ready and customer.visit_type != "return_only":
                 self.stats.record_not_ready_encounter(now, customer.entity_id)
                 customer.transition("leave_not_ready", now, station="counter")
+                self.pool.resolve_visit(customer.entity_id)
                 self.stats.record_left_not_ready(now, customer.entity_id, will_retry=False)
                 self.trace_logger.log(
                     now,
@@ -550,6 +552,7 @@ class ModeASimulation:
                 else "complete_handover"
             )
             customer.transition(fsm_event, now, station="counter")
+            self.pool.resolve_visit(customer.entity_id)
             wq1 = max(0.0, (customer.t_start_1 or now) - customer.arrival_time)
             service_total = t_obj.total_duration
             self.stats.record_served(
@@ -600,6 +603,7 @@ class ModeASimulation:
             if customer.can_trigger("renege"):
                 customer.transition("renege", now, station="queue")
             customer.t_exit = now
+            self.pool.resolve_visit(customer.entity_id)
             self.stats.record_renege(now, customer.entity_id)
             self.trace_logger.log(
                 now,
@@ -617,7 +621,7 @@ class ModeASimulation:
             if t_arr > now:
                 yield self.env.timeout(t_arr - now)
             now = float(self.env.now)
-            if self._opening.window_at(now) is None or self.pool.is_zero_cap_break_active(now):
+            if self._opening.window_at(now) is None or self.pool.entrance_closed_for_break():
                 continue
 
             customer, u_balk = self._sample_customer(idx, now)
@@ -656,6 +660,7 @@ class ModeASimulation:
 
             customer.transition("enqueue_1", now, station="queue")
             customer.t_enq_1 = now
+            self.pool.admit_visit(customer.entity_id)
             task = self._build_mode_a_task(customer)
             self.pool.enqueue(task)
 
@@ -2163,9 +2168,7 @@ class ModeBSimulation:
         is_retry: bool,
     ) -> None:
         now = float(self.env.now)
-        if self._opening.window_at(now) is None:
-            return
-        if self.pool.is_zero_cap_break_active(now):
+        if self._opening.window_at(now) is None or self.pool.entrance_closed_for_break():
             return
 
         cust_idx = self._cust_seq
@@ -2209,6 +2212,7 @@ class ModeBSimulation:
 
         customer.transition("enqueue_1", now, station="queue")
         customer.t_enq_1 = now
+        self.pool.admit_visit(customer.entity_id)
         if visit_type == "return_only" or order is None:
             task = self._build_return_only_task(customer)
         else:
@@ -2402,6 +2406,7 @@ class ModeBSimulation:
             if customer.can_trigger("renege"):
                 customer.transition("renege", now, station="queue")
             customer.t_exit = now
+            self.pool.resolve_visit(customer.entity_id)
             self.stats.record_renege(now, customer.entity_id)
             self.trace_logger.log(
                 now,
@@ -2430,6 +2435,7 @@ class ModeBSimulation:
             customer.t_end_1 = now
             customer.t_exit = now
             customer.transition("complete_return", now, station="counter")
+            self.pool.resolve_visit(customer.entity_id)
             wq1 = max(0.0, float(customer.t_start_1 or now) - customer.arrival_time)
             service_total = t_obj.total_duration
             self.stats.record_served(
@@ -2463,6 +2469,7 @@ class ModeBSimulation:
 
     def _record_customer_done(self, customer: Customer, now: float, service_total: float) -> None:
         customer.t_exit = now
+        self.pool.resolve_visit(customer.entity_id)
         wq1 = max(0.0, float(customer.t_start_1 or now) - customer.arrival_time)
         w_deliv: float | None = None
         if customer.t_wait_start is not None and customer.t_wait_end is not None:
@@ -2497,6 +2504,7 @@ class ModeBSimulation:
         event_name = "split_and_leave" if split else "leave_not_ready"
         customer.transition(event_name, now, station="counter")
         customer.t_exit = now
+        self.pool.resolve_visit(customer.entity_id)
         self.stats.record_left_not_ready(now, customer.entity_id, will_retry=will_retry)
         self.trace_logger.log(
             now,
@@ -2729,6 +2737,7 @@ class ModeBSimulation:
             if customer.can_trigger("close"):
                 customer.transition("close", end_t, station="waiting_room")
             customer.t_exit = end_t
+            self.pool.resolve_visit(customer.entity_id)
             self.stats.record_left_at_close(end_t, customer.entity_id)
             self.trace_logger.log(
                 end_t,
@@ -2755,6 +2764,7 @@ class ModeBSimulation:
             if customer.can_trigger("renege_wait"):
                 customer.transition("renege_wait", end_t, station="waiting_room")
             customer.t_exit = end_t
+            self.pool.resolve_visit(customer.entity_id)
             self.stats.record_abandoned_wait(end_t, customer.entity_id)
             self.trace_logger.log(
                 end_t,

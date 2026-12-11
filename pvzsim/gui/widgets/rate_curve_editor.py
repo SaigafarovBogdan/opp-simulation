@@ -1,9 +1,8 @@
-"""Interactive Tkinter widget for editing piecewise-constant NHPP rates and viewing rho(t)."""
+"""Editor for the daily piecewise-constant arrival intensity λ(t)."""
 
 from __future__ import annotations
 
 import copy
-import math
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
@@ -11,25 +10,16 @@ from tkinter import ttk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-from pvzsim.model.config import SECONDS_PER_HOUR, ScenarioConfig
-from pvzsim.model.validator import ValidationResult, validate_config
+from pvzsim.gui.widgets._draft import Draft, number_text, parse_number
+from pvzsim.gui.widgets._layout import error_label, note_label, number_fields
+from pvzsim.model.config import SECONDS_PER_DAY, SECONDS_PER_HOUR, ScenarioConfig
 
-
-def _parse_float(raw: str, label: str) -> float:
-    text = raw.strip().replace(",", ".")
-    if not text:
-        raise ValueError(f"Поле «{label}» не должно быть пустым.")
-    try:
-        val = float(text)
-    except ValueError as exc:
-        raise ValueError(f"Поле «{label}»: ожидается число, получено {raw!r}.") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"Поле «{label}» должно быть конечным числом.")
-    return val
+_RateRow = tuple[float, float, float | None, float | None]
+_ROW_PENDING = "Интервал не применён. Нажмите «Обновить» или «Отменить ввод»."
 
 
 class RateCurveEditor(ttk.Frame):
-    """Editor for hourly arrival/order rates (`1/hour`) with c(t) and rho(t) overlay plot."""
+    """Edit visit and order rates in 1/hour, keeping model values in seconds."""
 
     def __init__(
         self,
@@ -38,440 +28,387 @@ class RateCurveEditor(ttk.Frame):
         *,
         on_change: Callable[[ScenarioConfig], None] | None = None,
     ) -> None:
-        super().__init__(master, padding=6)
+        super().__init__(master, padding=4)
         self._on_change = on_change
-        self._config: ScenarioConfig = (
-            copy.deepcopy(config) if config is not None else ScenarioConfig.default_ozon()
-        )
-        self._syncing = False
-        self._rows: list[tuple[float, float, float, float]] = []
+        self._config = copy.deepcopy(config) if config is not None else ScenarioConfig.default_ozon()
+        self._rows: list[_RateRow] = []
         self._selected_idx: int | None = None
 
-        self.start_h_var = tk.StringVar(value="9")
-        self.end_h_var = tk.StringVar(value="10")
-        self.visit_h_var = tk.StringVar(value="6")
-        self.order_h_var = tk.StringVar(value="6")
+        self.start_h_var = tk.StringVar(self, value="9")
+        self.end_h_var = tk.StringVar(self, value="10")
+        self.visit_h_var = tk.StringVar(self, value="6")
+        self.order_h_var = tk.StringVar(self, value="6")
+        self._row_draft = Draft(self.start_h_var, self.end_h_var, self.visit_h_var, self.order_h_var)
 
-        self.cox_cv_var = tk.StringVar(value="0")
-        self.return_only_share_var = tk.StringVar(value="0.05")
-        self.p_early_visit_var = tk.StringVar(value="0.05")
-
-        self.summary_var = tk.StringVar(value="")
-        self.error_var = tk.StringVar(value="")
+        self.cox_cv_var = tk.StringVar(self)
+        self.return_only_share_var = tk.StringVar(self)
+        self.p_early_visit_var = tk.StringVar(self)
+        self._scalar_draft = Draft(self.cox_cv_var, self.return_only_share_var, self.p_early_visit_var)
+        self._scalar_error = tk.StringVar(self)
+        self._mode_note = tk.StringVar(self)
+        self.summary_var = tk.StringVar(self)
+        self.error_var = tk.StringVar(self)
 
         self._build_ui()
         self.refresh_from_config()
 
+    @property
+    def _mode_b(self) -> bool:
+        return self._config.general.mode == "endogenous_B"
+
     def _build_ui(self) -> None:
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(3, weight=1)
+        plot = ttk.Frame(self, height=224)
+        plot.grid(row=0, column=0, sticky="ew")
+        plot.grid_propagate(False)
+        plot.columnconfigure(0, weight=1)
+        plot.rowconfigure(0, weight=1)
+        self.figure = Figure(figsize=(3.6, 2.3), dpi=96, facecolor="#FFFFFF")
+        self.ax = self.figure.add_subplot(111)
+        self.canvas = FigureCanvasTkAgg(self.figure, master=plot)
+        self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+        note_label(self, textvariable=self.summary_var).grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        note_label(self, textvariable=self._mode_note).grid(row=2, column=0, sticky="ew", pady=(0, 8))
 
-        # Scalar arrival parameters
-        scalars_frame = ttk.LabelFrame(self, text="Параметры потоков", padding=4)
-        scalars_frame.grid(row=0, column=0, sticky="ew", pady=(0, 4))
-        for col in range(3):
-            scalars_frame.columnconfigure(col, weight=1)
-
-        ttk.Label(scalars_frame, text="cox_cv:").grid(row=0, column=0, sticky="w", padx=(0, 4))
-        self.cox_entry = ttk.Entry(scalars_frame, textvariable=self.cox_cv_var, width=8)
-        self.cox_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8))
-
-        ttk.Label(scalars_frame, text="return_only_share:").grid(
-            row=0, column=1, sticky="w", padx=(0, 4)
-        )
-        self.return_share_entry = ttk.Entry(
-            scalars_frame, textvariable=self.return_only_share_var, width=8
-        )
-        self.return_share_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8))
-
-        ttk.Label(scalars_frame, text="p_early_visit:").grid(
-            row=0, column=2, sticky="w", padx=(0, 4)
-        )
-        self.early_visit_entry = ttk.Entry(
-            scalars_frame, textvariable=self.p_early_visit_var, width=8
-        )
-        self.early_visit_entry.grid(row=1, column=2, sticky="ew", padx=(0, 8))
-
-        self.apply_scalars_btn = ttk.Button(
-            scalars_frame, text="Применить", command=self._commit_changes
-        )
-        self.apply_scalars_btn.grid(row=1, column=3, sticky="e")
-
-        # Interval table + inline row editor
-        table_frame = ttk.LabelFrame(self, text="Кусочно-постоянная λ(t) (1/час)", padding=4)
-        table_frame.grid(row=1, column=0, sticky="ew", pady=(0, 4))
-        table_frame.columnconfigure(0, weight=1)
-
-        columns = ("interval", "visit", "order")
-        self.tree = ttk.Treeview(
-            table_frame, columns=columns, show="headings", height=6, selectmode="browse"
-        )
-        self.tree.heading("interval", text="Интервал (ч)")
-        self.tree.heading("visit", text="Визиты (1/ч)")
-        self.tree.heading("order", text="Заказы (1/ч)")
-        self.tree.column("interval", width=110, anchor="center")
-        self.tree.column("visit", width=105, anchor="e")
-        self.tree.column("order", width=105, anchor="e")
+        table = ttk.Frame(self)
+        table.grid(row=3, column=0, sticky="ew")
+        table.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(table, columns=("interval", "visit", "order"),
+                                 show="headings", selectmode="browse", height=6)
+        for key, title in (("interval", "Интервал, ч"), ("visit", "Визиты, 1/ч"), ("order", "Заказы, 1/ч")):
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=90, minwidth=70, anchor="center")
         self.tree.grid(row=0, column=0, sticky="ew")
-
-        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=scroll.set)
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
-        row_edit = ttk.Frame(table_frame, padding=(0, 4, 0, 0))
-        row_edit.grid(row=1, column=0, columnspan=2, sticky="ew")
-        for col in (1, 3, 5, 7):
-            row_edit.columnconfigure(col, weight=1)
+        row = ttk.Frame(self)
+        row.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        self.start_h_entry, self.end_h_entry, self.visit_h_entry, self.order_h_entry = number_fields(row, (
+            ("Начало, ч", self.start_h_var), ("Конец, ч", self.end_h_var),
+            ("Визиты, 1/ч", self.visit_h_var), ("Заказы, 1/ч", self.order_h_var),
+        ))
+        for entry in (self.start_h_entry, self.end_h_entry, self.visit_h_entry, self.order_h_entry):
+            entry.bind("<Return>", lambda _e: self._update_selected_interval())
 
-        ttk.Label(row_edit, text="От (ч):").grid(row=0, column=0, sticky="w", padx=(0, 2))
-        self.start_h_entry = ttk.Entry(row_edit, textvariable=self.start_h_var, width=6)
-        self.start_h_entry.grid(row=0, column=1, sticky="ew", padx=(0, 6))
-
-        ttk.Label(row_edit, text="До (ч):").grid(row=0, column=2, sticky="w", padx=(0, 2))
-        self.end_h_entry = ttk.Entry(row_edit, textvariable=self.end_h_var, width=6)
-        self.end_h_entry.grid(row=0, column=3, sticky="ew", padx=(0, 6))
-
-        ttk.Label(row_edit, text="Визиты:").grid(row=0, column=4, sticky="w", padx=(0, 2))
-        self.visit_h_entry = ttk.Entry(row_edit, textvariable=self.visit_h_var, width=7)
-        self.visit_h_entry.grid(row=0, column=5, sticky="ew", padx=(0, 6))
-
-        ttk.Label(row_edit, text="Заказы:").grid(row=0, column=6, sticky="w", padx=(0, 2))
-        self.order_h_entry = ttk.Entry(row_edit, textvariable=self.order_h_var, width=7)
-        self.order_h_entry.grid(row=0, column=7, sticky="ew")
-
-        btns = ttk.Frame(table_frame, padding=(0, 4, 0, 0))
-        btns.grid(row=2, column=0, columnspan=2, sticky="ew")
-        ttk.Button(btns, text="Обновить интервал", command=self._update_selected_interval).pack(
-            side="left", padx=(0, 6)
-        )
-        ttk.Button(btns, text="Добавить интервал", command=self._add_interval).pack(
-            side="left", padx=(0, 6)
-        )
-        ttk.Button(btns, text="Удалить интервал", command=self._delete_selected_interval).pack(
-            side="left"
+        buttons = ttk.Frame(self)
+        buttons.grid(row=5, column=0, sticky="ew", pady=(4, 0))
+        for col, (label, command) in enumerate((
+            ("Обновить", self._update_selected_interval), ("Добавить", self._add_interval),
+            ("Удалить", self._delete_selected_interval), ("Отменить ввод", self._cancel_interval),
+        )):
+            ttk.Button(buttons, text=label, command=command).grid(
+                row=col // 2, column=col % 2, sticky="ew", padx=(0, 4), pady=(0, 4)
+            )
+        self.error_label = error_label(self, self.error_var, row=6, column=0, pady=(0, 4))
+        note_label(self, "Новый интервал продлевает профиль до 24 ч или делит выбранный интервал.").grid(
+            row=7, column=0, sticky="ew", pady=(0, 8)
         )
 
-        # Summary & Error labels
-        info_frame = ttk.Frame(self)
-        info_frame.grid(row=2, column=0, sticky="ew", pady=(0, 2))
-        info_frame.columnconfigure(0, weight=1)
-        ttk.Label(info_frame, textvariable=self.summary_var, font=("TkDefaultFont", 9, "bold")).grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Label(
-            info_frame, textvariable=self.error_var, foreground="#b00020", wraplength=520
-        ).grid(row=1, column=0, sticky="w")
-
-        # Matplotlib overlay plot: lambda(t), c(t), rho(t)
-        plot_frame = ttk.Frame(self)
-        plot_frame.grid(row=3, column=0, sticky="nsew")
-        plot_frame.columnconfigure(0, weight=1)
-        plot_frame.rowconfigure(0, weight=1)
-
-        self.figure = Figure(figsize=(5.2, 2.7), dpi=96)
-        self.ax = self.figure.add_subplot(111)
-        self.ax2 = self.ax.twinx()
-        self.canvas = FigureCanvasTkAgg(self.figure, master=plot_frame)
-        self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
-
+        scalars = ttk.Frame(self)
+        scalars.grid(row=8, column=0, sticky="ew")
+        self.cox_entry, self.return_share_entry, self.early_visit_entry = number_fields(scalars, (
+            ("Дневной CV", self.cox_cv_var), ("Доля возвратов", self.return_only_share_var),
+            ("Ранний визит (B)", self.p_early_visit_var),
+        ))
         for entry in (self.cox_entry, self.return_share_entry, self.early_visit_entry):
             entry.bind("<Return>", lambda _e: self._commit_changes())
             entry.bind("<FocusOut>", lambda _e: self._commit_changes())
-        for entry in (self.visit_h_entry, self.order_h_entry, self.start_h_entry, self.end_h_entry):
-            entry.bind("<Return>", lambda _e: self._update_selected_interval())
+        self._scalar_error_label = error_label(self, self._scalar_error, row=9, column=0, pady=(4, 0))
+        note_label(self, "Дневной CV задаёт случайный разброс интенсивности между днями. 0 — без разброса.").grid(
+            row=10, column=0, sticky="ew", pady=(4, 0)
+        )
 
-    def set_config(self, config: ScenarioConfig) -> None:
-        """Bind a new `ScenarioConfig` and reload widget without firing `on_change`."""
+    def set_config(self, config: ScenarioConfig, *, preserve_pending: bool = False) -> None:
+        """Load the committed profile and optionally keep edited entries."""
         if not isinstance(config, ScenarioConfig):
             raise TypeError(f"config must be ScenarioConfig, got {type(config).__name__}")
+        same_profile = all(getattr(config.arrivals, field) == getattr(self._config.arrivals, field) for field in (
+            "breaks_sec", "rates_visit_per_sec", "rates_order_per_sec"
+        ))
         self._config = copy.deepcopy(config)
-        self.refresh_from_config()
-
-    def refresh_from_config(self) -> None:
-        """Sync UI table, scalar fields, and matplotlib plot from `self._config`."""
-        self._syncing = True
-        try:
-            arr = self._config.arrivals
-            self.cox_cv_var.set(f"{float(arr.cox_cv):g}")
-            self.return_only_share_var.set(f"{float(arr.return_only_share):g}")
-            self.p_early_visit_var.set(f"{float(arr.p_early_visit):g}")
-
-            breaks = [float(b) / SECONDS_PER_HOUR for b in arr.breaks_sec]
-            n = min(
-                max(0, len(breaks) - 1),
-                len(arr.rates_visit_per_sec),
-                len(arr.rates_order_per_sec),
-            )
-            self._rows = [
-                (
-                    breaks[i],
-                    breaks[i + 1],
-                    float(arr.rates_visit_per_sec[i]) * SECONDS_PER_HOUR,
-                    float(arr.rates_order_per_sec[i]) * SECONDS_PER_HOUR,
-                )
-                for i in range(n)
-            ]
-            self._populate_tree()
-        finally:
-            self._syncing = False
+        self._load_scalars(preserve_pending)
+        if not (preserve_pending and same_profile):
+            self._reload_profile(preserve_pending)
+        self._set_mode_ui()
         self._refresh_plot()
 
-    def _populate_tree(self) -> None:
-        selected = self._selected_idx
+    def refresh_from_config(self) -> None:
+        self.set_config(self._config)
+
+    def set_mode(self, mode: str) -> None:
+        if mode != self._config.general.mode:
+            self._config.general.mode = mode
+            self._set_mode_ui()
+            self._refresh_plot()
+
+    def _load_scalars(self, preserve_pending: bool) -> None:
+        arr = self._config.arrivals
+        self._scalar_draft.load(tuple(number_text(x) for x in (
+            arr.cox_cv, arr.return_only_share, arr.p_early_visit
+        )), preserve_pending=preserve_pending)
+        if not self._scalar_draft.changed():
+            self._scalar_error.set("")
+
+    def _reload_profile(self, preserve_pending: bool) -> None:
+        arr = self._config.arrivals
+        self._rows = [
+            (start, end,
+             arr.rates_visit_per_sec[idx] if idx < len(arr.rates_visit_per_sec) else None,
+             arr.rates_order_per_sec[idx] if idx < len(arr.rates_order_per_sec) else None)
+            for idx, (start, end) in enumerate(zip(arr.breaks_sec, arr.breaks_sec[1:]))
+        ]
+        self._populate_tree(preserve_pending=preserve_pending)
+        if not self._row_draft.changed():
+            self.error_var.set("")
+
+    def _set_mode_ui(self) -> None:
+        self.tree.configure(displaycolumns=("interval", "visit", "order") if self._mode_b else ("interval", "visit"))
+        for entry in (self.order_h_entry, self.early_visit_entry):
+            entry.state(["!disabled"] if self._mode_b else ["disabled"])
+        self._mode_note.set("λ(t) — базовое число событий в час." if self._mode_b else
+                            "λ(t) — базовые визиты в час. Заказы и ранние визиты действуют только в B.")
+
+    def _populate_tree(self, *, preserve_pending: bool = False) -> None:
         self.tree.delete(*self.tree.get_children())
-        for idx, (s_h, e_h, v_h, o_h) in enumerate(self._rows):
-            self.tree.insert(
-                "",
-                "end",
-                iid=str(idx),
-                values=(f"{s_h:g}–{e_h:g}", f"{v_h:.2f}", f"{o_h:.2f}"),
-            )
+        for idx, (start, end, visit, order) in enumerate(self._rows):
+            self.tree.insert("", "end", iid=str(idx), values=(
+                f"{start / SECONDS_PER_HOUR:.6g}–{end / SECONDS_PER_HOUR:.6g}",
+                "—" if visit is None else f"{visit * SECONDS_PER_HOUR:.6g}",
+                "—" if order is None else f"{order * SECONDS_PER_HOUR:.6g}",
+            ))
         if self._rows:
-            target = 0 if selected is None or selected >= len(self._rows) else selected
-            self.tree.selection_set(str(target))
-            self._load_row_into_inputs(target)
+            idx = min(len(self._rows) - 1, self._selected_idx or 0)
+            self._select_row(idx, preserve_pending=preserve_pending)
         else:
             self._selected_idx = None
+            self._row_draft.load(("9", "10", "0", "0"), preserve_pending=preserve_pending)
 
-    def _load_row_into_inputs(self, idx: int) -> None:
-        if 0 <= idx < len(self._rows):
-            s_h, e_h, v_h, o_h = self._rows[idx]
-            self._selected_idx = idx
-            self.start_h_var.set(f"{s_h:g}")
-            self.end_h_var.set(f"{e_h:g}")
-            self.visit_h_var.set(f"{v_h:g}")
-            self.order_h_var.set(f"{o_h:g}")
+    def _select_row(self, idx: int, *, preserve_pending: bool = False) -> None:
+        self._selected_idx = idx
+        s, e, v, o = self._rows[idx]
+        self._row_draft.load((
+            number_text(s / SECONDS_PER_HOUR), number_text(e / SECONDS_PER_HOUR),
+            number_text(None if v is None else v * SECONDS_PER_HOUR),
+            number_text(None if o is None else o * SECONDS_PER_HOUR),
+        ), preserve_pending=preserve_pending)
+        self.tree.selection_set(str(idx))
+        self.tree.see(str(idx))
 
-    def _on_tree_select(self, _event: tk.Event[tk.Misc] | None = None) -> None:
-        sel = self.tree.selection()
-        if not sel:
+    def _on_tree_select(self, _event: tk.Event | None = None) -> None:
+        selection = self.tree.selection()
+        if not selection:
             return
-        idx = int(sel[0])
-        self._load_row_into_inputs(idx)
+        idx = int(selection[0])
+        if idx == self._selected_idx:
+            return
+        if self._row_draft.changed() and self._selected_idx is not None:
+            self.error_var.set(_ROW_PENDING)
+            self.tree.selection_set(str(self._selected_idx))
+            self.tree.focus(str(self._selected_idx))
+            return
+        self._select_row(idx)
+        self.error_var.set("")
+
+    def _cancel_interval(self) -> None:
+        self._row_draft.reset()
+        self.error_var.set("")
+
+    def _read_row(self, existing: _RateRow | None) -> _RateRow:
+        s, e, v, o = existing if existing is not None else (None, None, None, None)
+        if s is None or self._row_draft.changed(self.start_h_var):
+            s = parse_number(self.start_h_var.get(), "Начало, ч") * SECONDS_PER_HOUR
+        if e is None or self._row_draft.changed(self.end_h_var):
+            e = parse_number(self.end_h_var.get(), "Конец, ч") * SECONDS_PER_HOUR
+        if v is None or self._row_draft.changed(self.visit_h_var):
+            v = parse_number(self.visit_h_var.get(), "Визиты, 1/ч") / SECONDS_PER_HOUR
+        if self._row_draft.changed(self.order_h_var) or ((self._mode_b or existing is None) and o is None):
+            o = parse_number(self.order_h_var.get(), "Заказы, 1/ч") / SECONDS_PER_HOUR
+        if not 0 <= s < e <= SECONDS_PER_DAY:
+            raise ValueError("Границы интервала: 0 ≤ начало < конец ≤ 24 ч.")
+        if v < 0 or (o is not None and o < 0):
+            raise ValueError("Интенсивность не может быть отрицательной.")
+        return s, e, v, o
 
     def set_interval_rates(self, index: int, visit_per_hour: float, order_per_hour: float) -> None:
-        """Programmatically set rates (`1/hour`) for interval `index` and update plot."""
-        if not (0 <= index < len(self._rows)):
+        """Programmatically set rates (1/hour) for one interval."""
+        if not 0 <= index < len(self._rows):
             raise IndexError(f"Interval index {index} out of range 0..{len(self._rows) - 1}")
-        s_h, e_h, _, _ = self._rows[index]
-        self._rows[index] = (s_h, e_h, float(visit_per_hour), float(order_per_hour))
-        self._selected_idx = index
-        self._populate_tree()
-        self._commit_changes()
+        start, end, _, _ = self._rows[index]
+        v = parse_number(visit_per_hour, "Визиты, 1/ч") / SECONDS_PER_HOUR
+        o = parse_number(order_per_hour, "Заказы, 1/ч") / SECONDS_PER_HOUR
+        if min(v, o) < 0:
+            raise ValueError("Интенсивность не может быть отрицательной.")
+        self._rows[index] = (start, end, v, o)
+        if not self._row_draft.changed():
+            self._selected_idx = index
+        self._apply_rows(preserve_pending=True)
 
     def _update_selected_interval(self) -> None:
-        if not self._rows:
+        idx = self._selected_idx
+        if idx is None:
+            self.error_var.set("Нажмите «Добавить», чтобы задать первый интервал.")
             return
-        idx = 0 if self._selected_idx is None else self._selected_idx
-        if idx >= len(self._rows):
-            idx = len(self._rows) - 1
         try:
-            s_h = _parse_float(self.start_h_var.get(), "От (ч)")
-            e_h = _parse_float(self.end_h_var.get(), "До (ч)")
-            v_h = _parse_float(self.visit_h_var.get(), "Визиты (1/ч)")
-            o_h = _parse_float(self.order_h_var.get(), "Заказы (1/ч)")
-            if not (0.0 <= s_h < e_h <= 24.0):
-                raise ValueError("Границы интервала должны удовлетворять 0 <= От < До <= 24.")
-            if v_h < 0.0 or o_h < 0.0:
-                raise ValueError("Интенсивности не могут быть отрицательными.")
-
-            # Keep adjacent boundaries contiguous
-            if idx > 0 and abs(s_h - self._rows[idx - 1][1]) > 1e-9:
-                prev_s, _, prev_v, prev_o = self._rows[idx - 1]
-                if s_h <= prev_s:
-                    raise ValueError("Начало интервала пересекает предыдущий интервал.")
-                self._rows[idx - 1] = (prev_s, s_h, prev_v, prev_o)
-            if idx + 1 < len(self._rows) and abs(e_h - self._rows[idx + 1][0]) > 1e-9:
-                _, next_e, next_v, next_o = self._rows[idx + 1]
-                if e_h >= next_e:
-                    raise ValueError("Конец интервала пересекает следующий интервал.")
-                self._rows[idx + 1] = (e_h, next_e, next_v, next_o)
-
-            self._rows[idx] = (s_h, e_h, v_h, o_h)
-            self._selected_idx = idx
-            self._populate_tree()
-            self._commit_changes()
+            row = self._read_row(self._rows[idx])
+            s, e, _, _ = row
+            if idx > 0 and s <= self._rows[idx - 1][0]:
+                raise ValueError("Начало пересекает предыдущий интервал.")
+            if idx + 1 < len(self._rows) and e >= self._rows[idx + 1][1]:
+                raise ValueError("Конец пересекает следующий интервал.")
+            if idx > 0:
+                prev_s, _, v, o = self._rows[idx - 1]
+                self._rows[idx - 1] = prev_s, s, v, o
+            if idx + 1 < len(self._rows):
+                _, next_e, v, o = self._rows[idx + 1]
+                self._rows[idx + 1] = e, next_e, v, o
+            self._rows[idx] = row
+            self._apply_rows()
         except ValueError as exc:
             self.error_var.set(str(exc))
 
     def _add_interval(self) -> None:
         try:
-            v_h = _parse_float(self.visit_h_var.get(), "Визиты (1/ч)")
-            o_h = _parse_float(self.order_h_var.get(), "Заказы (1/ч)")
-            if v_h < 0.0 or o_h < 0.0:
-                raise ValueError("Интенсивности не могут быть отрицательными.")
             if not self._rows:
-                s_h = _parse_float(self.start_h_var.get(), "От (ч)")
-                e_h = _parse_float(self.end_h_var.get(), "До (ч)")
-                if not (0.0 <= s_h < e_h <= 24.0):
-                    raise ValueError("Границы интервала должны удовлетворять 0 <= От < До <= 24.")
-                self._rows.append((s_h, e_h, v_h, o_h))
+                self._rows.append(self._read_row(None))
                 self._selected_idx = 0
             else:
-                last_e = self._rows[-1][1]
-                if last_e < 24.0:
-                    new_e = min(24.0, last_e + 1.0)
-                    self._rows.append((last_e, new_e, v_h, o_h))
+                self._row_draft.require_applied(self.error_var, _ROW_PENDING)
+                _, end, v, o = self._rows[-1]
+                if end < SECONDS_PER_DAY:
+                    self._rows.append((end, min(SECONDS_PER_DAY, end + SECONDS_PER_HOUR), v, o))
                     self._selected_idx = len(self._rows) - 1
                 else:
-                    # Split selected interval in half
-                    idx = 0 if self._selected_idx is None else self._selected_idx
-                    s_h, e_h, old_v, old_o = self._rows[idx]
-                    mid = 0.5 * (s_h + e_h)
-                    if mid <= s_h + 1e-6 or mid >= e_h - 1e-6:
-                        raise ValueError("Невозможно разделить интервал: слишком малая длина.")
-                    self._rows[idx] = (s_h, mid, old_v, old_o)
-                    self._rows.insert(idx + 1, (mid, e_h, v_h, o_h))
+                    idx = self._selected_idx or 0
+                    start, end, v, o = self._rows[idx]
+                    mid = (start + end) / 2.0
+                    if not start < mid < end:
+                        raise ValueError("Интервал слишком короткий для разделения.")
+                    self._rows[idx:idx + 1] = [(start, mid, v, o), (mid, end, v, o)]
                     self._selected_idx = idx + 1
-            self._populate_tree()
-            self._commit_changes()
+            self._apply_rows()
         except ValueError as exc:
             self.error_var.set(str(exc))
 
     def _delete_selected_interval(self) -> None:
-        if len(self._rows) <= 1:
-            self.error_var.set("Должен оставаться хотя бы один интервал профиля.")
+        try:
+            self._row_draft.require_applied(self.error_var, _ROW_PENDING)
+        except ValueError:
             return
-        idx = 0 if self._selected_idx is None else self._selected_idx
-        if idx >= len(self._rows):
+        if len(self._rows) <= 1 or self._selected_idx is None:
+            self.error_var.set("Оставьте в профиле хотя бы один интервал.")
             return
-        removed = self._rows.pop(idx)
+        idx = self._selected_idx
+        start, _, _, _ = self._rows.pop(idx)
         if 0 < idx < len(self._rows):
-            # Merge gap into following interval to keep breaks contiguous
-            _, next_e, next_v, next_o = self._rows[idx]
-            self._rows[idx] = (removed[0], next_e, next_v, next_o)
+            _, end, v, o = self._rows[idx]
+            self._rows[idx] = start, end, v, o
         self._selected_idx = min(idx, len(self._rows) - 1)
-        self._populate_tree()
-        self._commit_changes()
+        self._apply_rows()
+
+    def _apply_rows(self, *, preserve_pending: bool = False) -> None:
+        arr = self._config.arrivals
+        arr.breaks_sec = [self._rows[0][0], *(row[1] for row in self._rows)]
+        arr.rates_visit_per_sec = [row[2] for row in self._rows if row[2] is not None]
+        arr.rates_order_per_sec = [row[3] for row in self._rows if row[3] is not None]
+        self._populate_tree(preserve_pending=preserve_pending)
+        if not self._row_draft.changed():
+            self.error_var.set("")
+        self._refresh_plot()
+        if not self._commit_changes():
+            self._emit()
+
+    def _read_scalars(self, target: ScenarioConfig) -> None:
+        changes = {}
+        try:
+            for field, variable, label in (
+                ("cox_cv", self.cox_cv_var, "Дневной CV"),
+                ("return_only_share", self.return_only_share_var, "Доля возвратов"),
+                ("p_early_visit", self.p_early_visit_var, "Ранний визит (B)"),
+            ):
+                if not self._scalar_draft.changed(variable):
+                    continue
+                value = parse_number(variable.get(), label)
+                if value < 0 or (field != "cox_cv" and value > 1):
+                    bounds = "от 0 до 1" if field != "cox_cv" else "не меньше 0"
+                    raise ValueError(f"«{label}»: введите значение {bounds}.")
+                changes[field] = value
+        except ValueError as exc:
+            self._scalar_error.set(str(exc))
+            raise
+        self._scalar_error.set("")
+        for field, value in changes.items():
+            setattr(target.arrivals, field, value)
+
+    def has_pending_changes(self) -> bool:
+        return self._row_draft.changed() or self._scalar_draft.changed()
+
+    def read_pending(self, target: ScenarioConfig) -> None:
+        message = _ROW_PENDING if self._selected_idx is not None else "Интервал не применён. Нажмите «Добавить» или «Отменить ввод»."
+        self.error_var.set("")
+        self._row_draft.require_applied(self.error_var, message)
+        self._read_scalars(target)
+
+    @property
+    def pending_error_widget(self) -> ttk.Label:
+        return self.error_label if self.error_var.get() else self._scalar_error_label
+
+    def accept_config(self, target: ScenarioConfig) -> None:
+        self._config = copy.deepcopy(target)
+        self._scalar_draft.accept()
+        self._scalar_error.set("")
+        self.error_var.set("")
 
     def apply_to_config(self) -> ScenarioConfig:
-        """Write current table and scalar inputs into `self._config` and return it."""
-        cox_cv = _parse_float(self.cox_cv_var.get(), "cox_cv")
-        return_share = _parse_float(self.return_only_share_var.get(), "return_only_share")
-        p_early = _parse_float(self.p_early_visit_var.get(), "p_early_visit")
-
-        if self._rows:
-            breaks_sec = [self._rows[0][0] * SECONDS_PER_HOUR] + [
-                row[1] * SECONDS_PER_HOUR for row in self._rows
-            ]
-            rates_visit = [row[2] / SECONDS_PER_HOUR for row in self._rows]
-            rates_order = [row[3] / SECONDS_PER_HOUR for row in self._rows]
-        else:
-            breaks_sec = []
-            rates_visit = []
-            rates_order = []
-
-        arr = self._config.arrivals
-        arr.breaks_sec = breaks_sec
-        arr.rates_visit_per_sec = rates_visit
-        arr.rates_order_per_sec = rates_order
-        arr.cox_cv = cox_cv
-        arr.return_only_share = return_share
-        arr.p_early_visit = p_early
-
-        self._refresh_plot()
+        self.read_pending(self._config)
+        self._scalar_draft.accept()
         return self._config
 
-    def _commit_changes(self) -> None:
-        if self._syncing:
-            return
+    def _commit_changes(self) -> bool:
+        if not self._scalar_draft.changed():
+            return False
         try:
-            cfg = self.apply_to_config()
-        except ValueError as exc:
-            self.error_var.set(str(exc))
-            return
+            self._read_scalars(self._config)
+        except ValueError:
+            return False
+        self._scalar_draft.accept()
+        self._emit()
+        return True
+
+    def _emit(self) -> None:
         if self._on_change is not None:
-            self._on_change(copy.deepcopy(cfg))
+            self._on_change(copy.deepcopy(self._config))
 
     def _refresh_plot(self) -> None:
         self.ax.clear()
-        self.ax2.clear()
-        self.ax2.yaxis.set_label_position("right")
-        self.ax2.yaxis.tick_right()
-
-        try:
-            val_res: ValidationResult = validate_config(self._config)
-        except Exception as exc:  # noqa: BLE001 — keep Tkinter alive on invalid inputs
-            self.error_var.set(f"Ошибка расчёта профиля: {exc}")
-            self.summary_var.set("")
-            self.canvas.draw_idle()
-            return
-
-        errors = [iss.message for iss in val_res.errors if iss.field.startswith("arrivals")]
-        self.error_var.set(errors[0] if errors else "")
-
-        arr = self._config.arrivals
-        handles = []
-        labels = []
-
-        if len(arr.breaks_sec) == len(arr.rates_visit_per_sec) + 1 and arr.rates_visit_per_sec:
-            x_h = [b / SECONDS_PER_HOUR for b in arr.breaks_sec]
-            y_v = [r * SECONDS_PER_HOUR for r in arr.rates_visit_per_sec]
-            y_o = [r * SECONDS_PER_HOUR for r in arr.rates_order_per_sec]
-            (line_v,) = self.ax.step(
-                x_h, [*y_v, y_v[-1]], where="post", color="#1f77b4", linewidth=1.8, label="Визиты λ_v (1/ч)"
-            )
-            (line_o,) = self.ax.step(
-                x_h,
-                [*y_o, y_o[-1]],
-                where="post",
-                color="#ff7f0e",
-                linestyle="--",
-                linewidth=1.6,
-                label="Заказы λ_o (1/ч)",
-            )
-            handles.extend([line_v, line_o])
-            labels.extend(["Визиты λ_v (1/ч)", "Заказы λ_o (1/ч)"])
-
-        rho_prof = val_res.rho_profile
-        if rho_prof:
-            rx = [iv.start_sec / SECONDS_PER_HOUR for iv in rho_prof] + [
-                rho_prof[-1].end_sec / SECONDS_PER_HOUR
-            ]
-            c_vals = [iv.staff_count for iv in rho_prof]
-            rho_vals = [float("nan") if math.isinf(iv.rho) else iv.rho for iv in rho_prof]
-
-            (line_c,) = self.ax2.step(
-                rx,
-                [*c_vals, c_vals[-1]],
-                where="post",
-                color="#2ca02c",
-                linestyle="-.",
-                linewidth=1.5,
-                label="Сотрудники c(t)",
-            )
-            (line_r,) = self.ax2.step(
-                rx,
-                [*rho_vals, rho_vals[-1]],
-                where="post",
-                color="#d62728",
-                linewidth=1.8,
-                label="Нагрузка ρ(t)",
-            )
-            self.ax2.axhline(1.0, color="#d62728", linestyle=":", linewidth=1.0, alpha=0.6)
-            handles.extend([line_c, line_r])
-            labels.extend(["Сотрудники c(t)", "Нагрузка ρ(t)"])
-
-            finite_rho = [r for r in rho_vals if not math.isnan(r)]
-            top_y2 = max([1.2, *c_vals, *finite_rho]) * 1.15
-            self.ax2.set_ylim(0.0, top_y2)
-
-        self.ax.set_xlabel("Время суток, ч")
-        self.ax.set_ylabel("Интенсивность, 1/час")
-        self.ax2.set_ylabel("c(t) / ρ(t)")
-        self.ax.grid(True, linestyle=":", alpha=0.5)
-        if handles:
-            self.ax.legend(handles, labels, loc="upper left", fontsize=7.5, frameon=True)
-
-        fb = val_res.flow_balance
-        rho_max_txt = "∞" if math.isinf(val_res.rho_max) else f"{val_res.rho_max:.2f}"
-        rho_mean_txt = "∞" if math.isinf(val_res.rho_mean) else f"{val_res.rho_mean:.2f}"
-        self.summary_var.set(
-            f"Заказов/сут: {fb.daily_orders:.1f} | ρ_mean: {rho_mean_txt} | ρ_max: {rho_max_txt}"
-        )
-
-        self.figure.tight_layout()
+        for offset, color, linestyle, label in (
+            (2, "#2563EB", "-", "Визиты"), (3, "#0D9488", "--", "Заказы")
+        ):
+            if not self._rows or (offset == 3 and not self._mode_b):
+                continue
+            bounds = [0, self._rows[0][0], *(row[1] for row in self._rows), SECONDS_PER_DAY]
+            x = [t / SECONDS_PER_HOUR for t in bounds]
+            y = [0, *((row[offset] * SECONDS_PER_HOUR) if row[offset] is not None else float("nan") for row in self._rows), 0, 0]
+            self.ax.step(x, y, where="post", color=color, linewidth=1.8, linestyle=linestyle, label=label)
+        visits = sum((end - start) * v for start, end, v, _ in self._rows if v is not None)
+        orders = sum((end - start) * o for start, end, _, o in self._rows if o is not None)
+        summary = f"Базовый профиль за сутки: визитов {visits:.1f}"
+        self.summary_var.set(f"{summary} · заказов {orders:.1f}" if self._mode_b else summary)
+        self.ax.set(xlim=(0.0, 24.0), xlabel="Время суток, ч", ylabel="λ(t), 1/ч")
+        self.ax.set_xticks(range(0, 25, 4))
+        self.ax.set_ylim(bottom=0.0)
+        self.ax.tick_params(axis="both", labelsize=8, colors="#475569", length=2)
+        self.ax.grid(axis="y", color="#E2E8F0", linewidth=0.7)
+        self.ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            self.ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            self.ax.spines[side].set_color("#E2E8F0")
+        if self.ax.lines:
+            self.ax.legend(loc="upper left", fontsize=8, ncols=2, frameon=False)
+        self.figure.subplots_adjust(left=0.17, right=0.96, bottom=0.22, top=0.94)
         self.canvas.draw_idle()
 
 

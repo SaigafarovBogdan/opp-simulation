@@ -812,10 +812,6 @@ class StaffConfig:
         default_factory=_default_employees,
         metadata=field_meta("Сотрудники", "list", description="Список сотрудников и графиков смен."),
     )
-    break_policy: str = field(
-        default="ignore",
-        metadata=field_meta("Политика перерывов", "enum", choices=("ignore", "zero_cap"), description="ignore или технический перерыв c(t)=0."),
-    )
     c_fitting: int = field(
         default=3,
         metadata=field_meta("Число кабинок примерки", "rooms", min_val=0, description="Ёмкость ресурса FittingRooms."),
@@ -845,7 +841,6 @@ class StaffConfig:
     def to_dict(self, *, external_units: bool = False) -> dict[str, Any]:
         return {
             "employees": [e.to_dict(external_units=external_units) for e in self.employees],
-            "break_policy": self.break_policy,
             "c_fitting": int(self.c_fitting),
             "lock_staff_on_fitting": bool(self.lock_staff_on_fitting),
             "dispatch_policy": self.dispatch_policy,
@@ -870,7 +865,6 @@ class StaffConfig:
         )
         return cls(
             employees=employees,
-            break_policy=str(data.get("break_policy", defaults.break_policy)),
             c_fitting=int(data.get("c_fitting", defaults.c_fitting)),
             lock_staff_on_fitting=bool(data.get("lock_staff_on_fitting", defaults.lock_staff_on_fitting)),
             dispatch_policy=str(data.get("dispatch_policy", defaults.dispatch_policy)),

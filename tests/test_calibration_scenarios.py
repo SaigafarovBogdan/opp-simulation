@@ -271,14 +271,13 @@ def test_stress_scenarios_kpi_directions() -> None:
 
 
 def test_compute_daily_staff_hours_exact() -> None:
-    """compute_daily_staff_hours accurately accounts for shifts, weekdays, and zero_cap breaks."""
+    """compute_daily_staff_hours accounts for shifts, weekdays, and scheduled breaks."""
     assert compute_daily_staff_hours(scenario_baseline()) == pytest.approx(17.0)
     assert compute_daily_staff_hours(scenario_single_staff()) == pytest.approx(12.0)
     assert compute_daily_staff_hours(scenario_two_staff_full_day()) == pytest.approx(24.0)
 
-    # Employee working 3 days/week for 8h with a 1h zero_cap break -> 3/7 * 7 = 3.0 h/day
+    # Employee working 3 days/week for 8h with a 1h break -> 3/7 * 7 = 3.0 h/day
     cfg = scenario_single_staff()
-    cfg.staff.break_policy = "zero_cap"
     cfg.staff.employees = [
         EmployeeConfig(
             emp_id="E1",

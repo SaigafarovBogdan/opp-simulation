@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import tkinter as tk
-from tkinter import font, ttk
+from tkinter import ttk
 from typing import Any
 
-from pvzsim.model.config import SECONDS_PER_HOUR, ScenarioConfig
+from pvzsim.gui._pipeline_renderer import Box, NODES, PipelineRenderer
+from pvzsim.gui.theme import COLORS
+from pvzsim.model.config import ScenarioConfig
 from pvzsim.runtime.trace import TraceEvent
 
 # ---------------------------------------------------------------------------
@@ -285,194 +287,12 @@ class ReplayReducer:
 
 
 # ---------------------------------------------------------------------------
-# Pipeline block definitions & color palettes
+# Shared settings and replay view
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class _BlockSpec:
-    key: str
-    title: str
-    section: str
-    sub_key: str | None
-    nx1: float
-    ny1: float
-    nx2: float
-    ny2: float
-    fill: str
-    outline: str
-    has_tokens: bool = False
-    token_kind: str = "customer"  # "customer" | "parcel"
-
-
-_BLOCK_SPECS: tuple[_BlockSpec, ...] = (
-    _BlockSpec(
-        key="entrance",
-        title="Вход / Балкинг",
-        section="arrivals",
-        sub_key=None,
-        nx1=0.02,
-        ny1=0.06,
-        nx2=0.19,
-        ny2=0.40,
-        fill="#f1f5f9",
-        outline="#475569",
-        has_tokens=False,
-    ),
-    _BlockSpec(
-        key="queue",
-        title="Очередь",
-        section="customer",
-        sub_key=None,
-        nx1=0.22,
-        ny1=0.06,
-        nx2=0.42,
-        ny2=0.40,
-        fill="#e0f2fe",
-        outline="#0284c7",
-        has_tokens=True,
-        token_kind="customer",
-    ),
-    _BlockSpec(
-        key="counter",
-        title="Стойка выдачи",
-        section="operations",
-        sub_key="identify",
-        nx1=0.45,
-        ny1=0.06,
-        nx2=0.66,
-        ny2=0.40,
-        fill="#ecfeff",
-        outline="#0891b2",
-        has_tokens=True,
-        token_kind="customer",
-    ),
-    _BlockSpec(
-        key="fitting",
-        title="Примерка",
-        section="staff",
-        sub_key="shifts",
-        nx1=0.70,
-        ny1=0.06,
-        nx2=0.98,
-        ny2=0.40,
-        fill="#f0fdf4",
-        outline="#16a34a",
-        has_tokens=True,
-        token_kind="customer",
-    ),
-    _BlockSpec(
-        key="waiting_room",
-        title="Зал ожидания доставки",
-        section="customer",
-        sub_key="delivery_patience",
-        nx1=0.02,
-        ny1=0.56,
-        nx2=0.24,
-        ny2=0.93,
-        fill="#fae8ff",
-        outline="#a21caf",
-        has_tokens=True,
-        token_kind="customer",
-    ),
-    _BlockSpec(
-        key="dock",
-        title="Рейсы / Док",
-        section="logistics",
-        sub_key="flights",
-        nx1=0.26,
-        ny1=0.56,
-        nx2=0.43,
-        ny2=0.93,
-        fill="#fefce8",
-        outline="#ca8a04",
-        has_tokens=True,
-        token_kind="parcel",
-    ),
-    _BlockSpec(
-        key="shelves",
-        title="Склад K_s",
-        section="logistics",
-        sub_key=None,
-        nx1=0.45,
-        ny1=0.56,
-        nx2=0.66,
-        ny2=0.93,
-        fill="#fff7ed",
-        outline="#ea580c",
-        has_tokens=True,
-        token_kind="parcel",
-    ),
-    _BlockSpec(
-        key="returns",
-        title="Возвраты K_ret",
-        section="logistics",
-        sub_key=None,
-        nx1=0.68,
-        ny1=0.56,
-        nx2=0.82,
-        ny2=0.93,
-        fill="#fff1f2",
-        outline="#e11d48",
-        has_tokens=True,
-        token_kind="parcel",
-    ),
-    _BlockSpec(
-        key="staff",
-        title="Сотрудники",
-        section="staff",
-        sub_key="shifts",
-        nx1=0.84,
-        ny1=0.48,
-        nx2=0.98,
-        ny2=0.93,
-        fill="#f5f3ff",
-        outline="#7c3aed",
-        has_tokens=False,
-    ),
-)
-
-_BLOCK_MAP: dict[str, _BlockSpec] = {b.key: b for b in _BLOCK_SPECS}
-_COMPACT_TITLES = {"entrance": "Вход", "waiting_room": "Зал ожидания"}
-
-_CLASS_COLORS: dict[int, str] = {
-    0: "#7c3aed",  # session_2 (post-fitting / waiting delivery)
-    1: "#2563eb",  # session_1 (pickup)
-    2: "#db2777",  # return_only
-    3: "#d97706",  # receive
-    4: "#ea580c",  # shelve
-    5: "#9333ea",  # outbound returns
-}
-
-_STAFF_STATUS_COLORS: dict[str, str] = {
-    "OFF_SHIFT": "#94a3b8",
-    "ON_SHIFT": "#86efac",
-    "IDLE": "#22c55e",
-    "SERVING_SESSION": "#2563eb",
-    "RECEIVING_SHIPMENT": "#d97706",
-    "SHELVING": "#ea580c",
-    "PREPARING_RETURNS": "#9333ea",
-    "ADMIN": "#0891b2",
-    "ON_BREAK": "#38bdf8",
-    "SUSPENDED": "#ef4444",
-}
-
-_STAFF_SHORT_LABEL: dict[str, str] = {
-    "OFF_SHIFT": "OFF",
-    "ON_SHIFT": "ON",
-    "IDLE": "IDLE",
-    "SERVING_SESSION": "BUSY",
-    "RECEIVING_SHIPMENT": "RECV",
-    "SHELVING": "SHLV",
-    "PREPARING_RETURNS": "RET",
-    "ADMIN": "ADM",
-    "ON_BREAK": "BRK",
-    "SUSPENDED": "SUSP",
-}
-
-
 class PipelineView(ttk.Frame):
-    """Auto-laid-out read-only PVZ pipeline schematic on `tk.Canvas` with reusable token pool."""
+    """Interactive scenario preview and read-only replay on a shared Canvas."""
 
     def __init__(
         self,
@@ -483,47 +303,34 @@ class PipelineView(ttk.Frame):
         compact: bool = False,
         width: int = 760,
         height: int = 340,
-        max_tokens_per_block: int = 8,
+        max_tokens_per_block: int | None = None,
     ) -> None:
         super().__init__(master)
-        self._config: ScenarioConfig = config if config is not None else ScenarioConfig.default_ozon()
-        self._on_block_click: Callable[[str, str | None], None] | None = on_block_click
-        self._compact: bool = bool(compact)
-        self._max_tokens: int = max(1, int(max_tokens_per_block))
+        self._config = config if config is not None else ScenarioConfig.default_ozon()
+        self._on_block_click = on_block_click
         self._last_state: ReplayState | None = None
-        self._canvas_w: int = max(240, int(width))
-        self._canvas_h: int = max(160, int(height))
+        self._canvas_size = max(240, int(width)), max(160, int(height))
+        self._hovered: str | None = None
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
-
         self.canvas = tk.Canvas(
-            self,
-            width=self._canvas_w,
-            height=self._canvas_h,
-            bg="#f8fafc",
-            highlightthickness=1,
-            highlightbackground="#cbd5e1",
+            self, width=self._canvas_size[0], height=self._canvas_size[1],
+            background=COLORS["page"], highlightthickness=0, borderwidth=0,
         )
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<Button-1>", self._on_canvas_click)
+        self.canvas.bind("<Motion>", self._on_canvas_motion)
+        self.canvas.bind("<Leave>", lambda _event: self._set_hover(None))
 
-        # Reusable Canvas item pools (allocated once per layout build, updated via coords/itemconfigure)
-        self._block_rects: dict[str, int] = {}
-        self._block_bboxes: dict[str, tuple[float, float, float, float]] = {}
-        self._block_subtitles: dict[str, int] = {}
-        self._block_counters: dict[str, int] = {}
-        self._token_pool: dict[str, list[int]] = {}
-        self._overflow_badges: dict[str, int] = {}
-
-        # Staff lamps + dashed binding lines
-        self._staff_slots: list[dict[str, int]] = []
-        self._staff_emp_ids: list[str] = []
-        self._layout_signature: tuple[Any, ...] | None = None
-        self._pool_rebuilds: int = 0
-
-        self._rebuild_scene()
+        limit = None if max_tokens_per_block is None else max(1, int(max_tokens_per_block))
+        self._renderer = PipelineRenderer(self.canvas, limit, compact, BUSY_STATES)
+        self._block_bboxes = self._renderer.block_bboxes
+        self._overflow_badges = self._renderer.overflow_badges
+        self._staff_slots = self._renderer.staff_slots
+        self._renderer.layout(*self._canvas_size)
+        self.set_preview(self._config)
 
     @property
     def config(self) -> ScenarioConfig:
@@ -531,492 +338,69 @@ class PipelineView(ttk.Frame):
 
     @property
     def pool_rebuilds(self) -> int:
-        """Number of full Canvas scene/pool rebuilds performed."""
-        return self._pool_rebuilds
+        """The full scene is allocated once, at construction."""
+        return 1
 
     def set_config(self, config: ScenarioConfig) -> None:
-        """Update `ScenarioConfig` and redraw static schematic if needed."""
+        """Update parameters without discarding a loaded replay frame."""
         self._config = config
-        self._rebuild_scene()
-        if self._last_state is not None:
-            self.render_state(self._last_state, config)
+        if self._last_state is None:
+            self._renderer.prepare_preview(config)
+        self._redraw()
 
-    def get_block_bbox(self, block_key: str) -> tuple[float, float, float, float] | None:
-        """Return current Canvas bounding box `(x1, y1, x2, y2)` for ``block_key``."""
+    def set_preview(self, config: ScenarioConfig) -> None:
+        """Clear the replay frame and restore parameter cards and navigation."""
+        self._last_state = None
+        self.set_config(config)
+
+    def get_block_bbox(self, block_key: str) -> Box | None:
+        """Return the current Canvas bounding box for a visible node."""
         return self._block_bboxes.get(block_key)
 
     def click_block(self, block_key: str) -> None:
-        """Programmatically invoke click handler for ``block_key``."""
-        spec = _BLOCK_MAP.get(block_key)
-        if spec is not None and self._on_block_click is not None:
-            self._on_block_click(spec.section, spec.sub_key)
-
-    def _on_canvas_configure(self, event: tk.Event[Any]) -> None:
-        w = max(240, int(event.width))
-        h = max(160, int(event.height))
-        if abs(w - self._canvas_w) >= 4 or abs(h - self._canvas_h) >= 4:
-            self._canvas_w = w
-            self._canvas_h = h
-            self._rebuild_scene()
-            if self._last_state is not None:
-                self.render_state(self._last_state, self._config)
-
-    def _compute_layout_signature(self, cfg: ScenarioConfig) -> tuple[Any, ...]:
-        return (
-            self._canvas_w,
-            self._canvas_h,
-            cfg.general.mode,
-            cfg.staff.c_fitting,
-            tuple(e.emp_id for e in cfg.staff.employees),
-        )
-
-    def _scale_box(self, spec: _BlockSpec) -> tuple[float, float, float, float]:
-        w = float(self._canvas_w)
-        h = float(self._canvas_h)
-        return (spec.nx1 * w, spec.ny1 * h, spec.nx2 * w, spec.ny2 * h)
-
-    def _station_center(self, station_key: str) -> tuple[float, float]:
-        bbox = self._block_bboxes.get(station_key)
-        if bbox is None:
-            bbox = self._block_bboxes.get("counter", (0.0, 0.0, 10.0, 10.0))
-        x1, y1, x2, y2 = bbox
-        return ((x1 + x2) * 0.5, (y1 + y2) * 0.5)
-
-    def _static_subtitle(self, spec: _BlockSpec, cfg: ScenarioConfig) -> str:
-        is_mode_b = cfg.general.mode == "endogenous_B"
-        if spec.key == "entrance":
-            peak_h = max(cfg.arrivals.rates_visit_per_sec, default=0.0) * SECONDS_PER_HOUR
-            return f"λ_max≈{peak_h:.1f}/ч"
-        if spec.key == "queue":
-            pol = {
-                "non_preemptive_steps": "NP",
-                "aging": "aging",
-                "preemptive_resume": "PR",
-            }.get(cfg.staff.dispatch_policy, cfg.staff.dispatch_policy)
-            return f"K_q={cfg.customer.K_q} | {pol}"
-        if spec.key == "counter":
-            return "Сессия 1 / 2"
-        if spec.key == "fitting":
-            return f"кабин: {cfg.staff.c_fitting} | p={cfg.customer.p_fitting:.2f}"
-        if spec.key == "waiting_room":
-            if not is_mode_b:
-                return "неактивен (Режим A)"
-            return f"{cfg.customer.wait_policy}"
-        if spec.key == "dock":
-            if not is_mode_b:
-                return "неактивен (Режим A)"
-            n_in = sum(1 for fl in cfg.logistics.flights if not fl.is_outbound)
-            return f"рейсов: {n_in}/сут"
-        if spec.key == "shelves":
-            if not is_mode_b:
-                return "неактивен (Режим A)"
-            return f"K_s={cfg.logistics.K_s} | {cfg.logistics.notify_at}"
-        if spec.key == "returns":
-            if not is_mode_b:
-                return "неактивен (Режим A)"
-            cap = "общ.K_s" if cfg.logistics.return_uses_shelf else f"K_ret={cfg.logistics.K_ret}"
-            return cap
-        if spec.key == "staff":
-            return f"сотр.: {len(cfg.staff.employees)}"
-        return ""
-
-    def _rebuild_scene(self) -> None:
-        c = self.canvas
-        c.delete("all")
-        self._block_rects.clear()
-        self._block_bboxes.clear()
-        self._block_subtitles.clear()
-        self._block_counters.clear()
-        self._token_pool.clear()
-        self._overflow_badges.clear()
-        self._staff_slots.clear()
-
-        cfg = self._config
-        self._layout_signature = self._compute_layout_signature(cfg)
-        self._pool_rebuilds += 1
-
-        self._scene_compact = self._compact or self._canvas_w < 460 or self._canvas_h < 280
-        is_compact = self._scene_compact
-        title_font = ("TkDefaultFont", 8 if is_compact else 9, "bold")
-        sub_font = ("TkDefaultFont", 7 if is_compact else 8)
-        badge_font = ("TkDefaultFont", 7 if is_compact else 8, "bold")
-        self._staff_label_font = font.Font(root=self, font=sub_font)
-        is_mode_b = cfg.general.mode == "endogenous_B"
-
-        # Compute bounding boxes first
-        for spec in _BLOCK_SPECS:
-            self._block_bboxes[spec.key] = self._scale_box(spec)
-
-        # Draw directed flow arrows between stations
-        def _arrow(src: str, dst: str, *, dash: tuple[int, int] | None = None, color: str = "#64748b") -> None:
-            sx1, sy1, sx2, sy2 = self._block_bboxes[src]
-            dx1, dy1, dx2, dy2 = self._block_bboxes[dst]
-            # Horizontal edge-to-edge when side-by-side, else vertical center-to-center
-            if abs((sy1 + sy2) - (dy1 + dy2)) < 0.15 * self._canvas_h:
-                y_mid = (max(sy1, dy1) + min(sy2, dy2)) * 0.5
-                x_start = sx2 if sx2 <= dx1 else sx1
-                x_end = dx1 if sx2 <= dx1 else dx2
-                c.create_line(x_start, y_mid, x_end, y_mid, arrow=tk.LAST, fill=color, width=1.5, dash=dash)
-            else:
-                x_mid = (max(sx1, dx1) + min(sx2, dx2)) * 0.5
-                if x_mid <= 0:
-                    x_mid = (sx1 + sx2) * 0.5
-                y_start = sy2 if sy2 <= dy1 else sy1
-                y_end = dy1 if sy2 <= dy1 else dy2
-                c.create_line(
-                    (sx1 + sx2) * 0.5,
-                    y_start,
-                    (dx1 + dx2) * 0.5,
-                    y_end,
-                    arrow=tk.LAST,
-                    fill=color,
-                    width=1.5,
-                    dash=dash,
-                )
-
-        _arrow("entrance", "queue")
-        _arrow("queue", "counter")
-        _arrow("counter", "fitting")
-        _arrow("dock", "shelves")
-        _arrow("shelves", "counter", dash=(4, 2))
-        _arrow("shelves", "returns", dash=(3, 2))
-        _arrow("counter", "waiting_room", dash=(4, 2))
-
-        # Draw blocks and allocate static labels + dynamic counters
-        for spec in _BLOCK_SPECS:
-            x1, y1, x2, y2 = self._block_bboxes[spec.key]
-            tag = f"block:{spec.key}"
-
-            inactive = (
-                (not is_mode_b and spec.key in ("waiting_room", "dock", "shelves", "returns"))
-                or (spec.key == "fitting" and cfg.staff.c_fitting <= 0)
-            )
-            fill_col = "#f1f5f9" if inactive else spec.fill
-            out_col = "#94a3b8" if inactive else spec.outline
-            dash_opt: tuple[int, int] | None = (4, 3) if inactive else None
-
-            rect_id = c.create_rectangle(
-                x1,
-                y1,
-                x2,
-                y2,
-                fill=fill_col,
-                outline=out_col,
-                width=1.6,
-                dash=dash_opt,
-                tags=(tag,),
-            )
-            self._block_rects[spec.key] = rect_id
-
-            cx = (x1 + x2) * 0.5
-            text_width = max(1, int(x2 - x1 - 8))
-
-            title_id = c.create_text(
-                cx,
-                y1 + 4,
-                text=_COMPACT_TITLES.get(spec.key, spec.title) if is_compact else spec.title,
-                font=title_font,
-                fill="#0f172a" if not inactive else "#64748b",
-                anchor="n", justify="center", width=text_width,
-                tags=(tag,),
-            )
-            sub_id = c.create_text(
-                cx,
-                c.bbox(title_id)[3] + 1,
-                text=self._static_subtitle(spec, cfg),
-                font=sub_font,
-                fill="#475569",
-                anchor="n", justify="center", width=text_width,
-                tags=(tag,),
-            )
-            self._block_subtitles[spec.key] = sub_id
-
-            cnt_id = c.create_text(
-                cx,
-                y2 - 4,
-                text=f"занято: 0/{len(cfg.staff.employees)}" if spec.key == "staff" else "",
-                font=badge_font,
-                fill="#0f172a",
-                anchor="s", justify="center", width=text_width,
-                tags=(tag,),
-            )
-            self._block_counters[spec.key] = cnt_id
-
-            if spec.has_tokens:
-                pool_ids: list[int] = []
-                for _ in range(self._max_tokens):
-                    if spec.token_kind == "customer":
-                        tok_id = c.create_oval(
-                            0, 0, 8, 8, fill="#2563eb", outline="#ffffff", width=1.0, state="hidden", tags=(tag,)
-                        )
-                    else:
-                        tok_id = c.create_rectangle(
-                            0, 0, 8, 8, fill="#ea580c", outline="#ffffff", width=1.0, state="hidden", tags=(tag,)
-                        )
-                    pool_ids.append(tok_id)
-                self._token_pool[spec.key] = pool_ids
-                badge_id = c.create_text(
-                    x2 - 5,
-                    y2 - 4,
-                    text="",
-                    font=badge_font,
-                    fill="#b91c1c",
-                    anchor="e",
-                    state="hidden",
-                    tags=(tag,),
-                )
-                self._overflow_badges[spec.key] = badge_id
-
-        # Pre-allocate staff status lamps, labels, and dashed binding lines inside/from "staff" block
-        sx1, _, sx2, _ = self._block_bboxes["staff"]
-        self._staff_emp_ids = [f"E:{e.emp_id}" if not str(e.emp_id).startswith("E:") else str(e.emp_id) for e in cfg.staff.employees]
-        top_y = c.bbox(self._block_subtitles["staff"])[3] + 3
-        avail_h = max(0.0, c.bbox(self._block_counters["staff"])[1] - 3 - top_y)
-        step_y = avail_h / max(1, len(self._staff_emp_ids))
-        lamp_r = min(5.0 if is_compact else 6.5, max(0.0, (step_y - 1) / 2))
-        lx = sx1 + lamp_r + 7
-        self._staff_label_width = sx2 - 4 - (lx + lamp_r + 4)
-        label_state = "normal" if step_y >= self._staff_label_font.metrics("linespace") + 2 else "hidden"
-
-        for idx, emp_key in enumerate(self._staff_emp_ids):
-            ly = top_y + (idx + 0.5) * step_y
-            line_id = c.create_line(
-                lx,
-                ly,
-                lx,
-                ly,
-                dash=(4, 3),
-                width=1.6,
-                fill="#7c3aed",
-                arrow=tk.LAST,
-                state="hidden",
-            )
-            lamp_id = c.create_oval(
-                lx - lamp_r,
-                ly - lamp_r,
-                lx + lamp_r,
-                ly + lamp_r,
-                fill=_STAFF_STATUS_COLORS["OFF_SHIFT"],
-                outline="#1e293b",
-                width=1.0,
-                state="normal" if lamp_r >= 1.0 else "hidden",
-                tags=("block:staff",),
-            )
-            short_name = emp_key.split(":", 1)[-1]
-            lbl_id = c.create_text(
-                lx + lamp_r + 4,
-                ly,
-                anchor="w",
-                text=self._fit_staff_label(short_name, "OFF"),
-                font=self._staff_label_font,
-                fill="#1e293b",
-                state=label_state,
-                tags=("block:staff",),
-            )
-            self._staff_slots.append(
-                {
-                    "emp_key": emp_key,
-                    "lx": lx,
-                    "ly": ly,
-                    "lamp_id": lamp_id,
-                    "label_id": lbl_id,
-                    "line_id": line_id,
-                }
-            )
-
-    def _fit_staff_label(self, employee: str, status: str) -> str:
-        full_label = f"{employee}: {status}"
-        for label in (full_label, employee):
-            if self._staff_label_font.measure(label) <= self._staff_label_width:
-                return label
-        return ""
-
-    def _handle_block_click(self, section: str, sub_key: str | None) -> None:
-        if self._on_block_click is not None:
-            self._on_block_click(section, sub_key)
-
-    def _on_canvas_click(self, event: tk.Event[Any]) -> None:
-        x = float(event.x)
-        y = float(event.y)
-        for spec in _BLOCK_SPECS:
-            bbox = self._block_bboxes.get(spec.key)
-            if bbox is not None:
-                x1, y1, x2, y2 = bbox
-                if x1 <= x <= x2 and y1 <= y <= y2:
-                    self._handle_block_click(spec.section, spec.sub_key)
-                    return
-
-    def _layout_tokens_in_block(
-        self,
-        block_key: str,
-        count: int,
-        colors: Sequence[str],
-        *,
-        is_parcel: bool,
-    ) -> None:
-        pool = self._token_pool.get(block_key)
-        badge_id = self._overflow_badges.get(block_key)
-        bbox = self._block_bboxes.get(block_key)
-        if pool is None or bbox is None:
-            return
-
-        c = self.canvas
-        x1, _, x2, _ = bbox
-        left, right = x1 + 5, x2 - 5
-        top = c.bbox(self._block_subtitles[block_key])[3] + 3
-        bottom = c.bbox(self._block_counters[block_key])[1] - 3
-        usable_h = max(0.0, bottom - top)
-        if badge_id is not None:
-            extra = max(0, int(count) - len(pool))
-            if extra > 0 and usable_h > 0:
-                c.coords(badge_id, right, (top + bottom) / 2)
-                c.itemconfigure(badge_id, text=f"+{extra}", state="normal")
-                bx1, by1, _bx2, by2 = c.bbox(badge_id)
-                if by1 >= top and by2 <= bottom and bx1 >= left:
-                    right = bx1 - 3
-                else:
-                    c.itemconfigure(badge_id, state="hidden")
-            else:
-                c.itemconfigure(badge_id, state="hidden")
-
-        usable_w = max(0.0, right - left)
-        n_show = min(max(0, int(count)), len(pool))
-        cols = min(4, max(1, int(usable_w // 14)))
-        rows = max(1, (len(pool) + cols - 1) // cols)
-        is_compact = self._scene_compact
-        r = 4.0 if is_compact else 5.0
-        if is_parcel:
-            r = 3.5 if is_compact else 4.5
-        dx = usable_w / cols
-        dy = min(14.0, usable_h / rows)
-        r = min(r, (dx - 2) / 2, (dy - 2) / 2)
-
-        for idx, item_id in enumerate(pool):
-            if idx < n_show and r >= 1.0:
-                row = idx // cols
-                col = idx % cols
-                cx = left + (col + 0.5) * dx
-                cy = top + (row + 0.5) * dy
-                col_hex = colors[idx] if idx < len(colors) else ("#ea580c" if is_parcel else "#2563eb")
-                c.coords(item_id, cx - r, cy - r, cx + r, cy + r)
-                c.itemconfigure(item_id, fill=col_hex, state="normal")
-            else:
-                c.itemconfigure(item_id, state="hidden")
+        """Open settings for a visible node in preview mode only."""
+        if self._last_state is None and self._on_block_click is not None and block_key in self._block_bboxes:
+            node = NODES[block_key]
+            self._on_block_click(node.section, node.sub_key)
 
     def render_state(self, state: ReplayState, config: ScenarioConfig | None = None) -> None:
-        """Render ``state`` onto the Canvas using only ``coords`` and ``itemconfigure`` on pooled items."""
-        cfg = config if config is not None else self._config
-        sig = self._compute_layout_signature(cfg)
-        if sig != self._layout_signature:
-            self._config = cfg
-            self._rebuild_scene()
-        else:
-            self._config = cfg
-
+        """Show one trace snapshot without allocating new Canvas items."""
+        if config is not None:
+            self._config = config
         self._last_state = state
-        c = self.canvas
-        is_mode_b = cfg.general.mode == "endogenous_B"
+        self._set_hover(None)
+        self._redraw()
 
-        # 1. Entrance block
-        open_txt = "OPEN" if state.is_open else "CLOSED"
-        c.itemconfigure(
-            self._block_counters["entrance"],
-            text=f"{open_txt} | отказ:{state.balked_count}",
-            fill="#15803d" if state.is_open else "#991b1b",
-        )
+    def _redraw(self) -> None:
+        self._renderer.render(self._config, self._last_state)
+        if self._hovered not in self._block_bboxes:
+            self._set_hover(None)
 
-        # 2. Queue block (customer/task tokens colored by priority class)
-        q_colors = [_CLASS_COLORS.get(state.entity_classes.get(ent, 1), "#2563eb") for ent in state.queue_items]
-        q_display_n = max(state.queue_len, len(state.queue_items))
-        c.itemconfigure(
-            self._block_counters["queue"],
-            text=f"L_q={state.queue_len}/{cfg.customer.K_q}",
-        )
-        self._layout_tokens_in_block("queue", q_display_n, q_colors, is_parcel=False)
+    def _on_canvas_configure(self, event: tk.Event[Any]) -> None:
+        size = max(130, event.width), max(1, event.height)
+        if size != self._canvas_size:
+            self._canvas_size = size
+            self._renderer.layout(*size)
+            self._redraw()
 
-        # 3. Counter block
-        cnt_colors = [_CLASS_COLORS.get(state.entity_classes.get(ent, 1), "#0891b2") for ent in state.counter_items]
-        c.itemconfigure(
-            self._block_counters["counter"],
-            text=f"актив:{len(state.counter_items)} | выд:{state.served_count}",
-        )
-        self._layout_tokens_in_block("counter", len(state.counter_items), cnt_colors, is_parcel=False)
+    def _block_at(self, x: float, y: float) -> str | None:
+        return next((key for key, (x1, y1, x2, y2) in self._block_bboxes.items()
+                     if x1 <= x <= x2 and y1 <= y <= y2), None)
 
-        # 4. Fitting rooms
-        fit_colors = ["#16a34a"] * len(state.fitting_items)
-        c.itemconfigure(
-            self._block_counters["fitting"],
-            text=f"{len(state.fitting_items)}/{cfg.staff.c_fitting}",
-        )
-        self._layout_tokens_in_block("fitting", len(state.fitting_items), fit_colors, is_parcel=False)
+    def _on_canvas_click(self, event: tk.Event[Any]) -> None:
+        key = self._block_at(event.x, event.y)
+        if key is not None:
+            self.click_block(key)
 
-        # 5. Waiting delivery room
-        wait_colors = ["#a21caf"] * len(state.waiting_delivery_items)
-        if is_mode_b:
-            c.itemconfigure(
-                self._block_counters["waiting_room"],
-                text=f"ждут:{len(state.waiting_delivery_items)} | ушл:{state.abandoned_wait_count}",
-            )
-        else:
-            c.itemconfigure(self._block_counters["waiting_room"], text="—")
-        self._layout_tokens_in_block("waiting_room", len(state.waiting_delivery_items), wait_colors, is_parcel=False)
+    def _on_canvas_motion(self, event: tk.Event[Any]) -> None:
+        if self._last_state is None and self._on_block_click is not None:
+            self._set_hover(self._block_at(event.x, event.y))
 
-        # 6. Dock
-        dock_n = state.dock_count if is_mode_b else 0
-        c.itemconfigure(
-            self._block_counters["dock"],
-            text=f"док: {state.dock_count}" if is_mode_b else "—",
-        )
-        self._layout_tokens_in_block("dock", dock_n, ["#ca8a04"] * min(dock_n, self._max_tokens), is_parcel=True)
-
-        # 7. Shelves (I(t) / K_s + overflow)
-        shelf_n = state.shelf_count if is_mode_b else 0
-        if is_mode_b:
-            ovf_sfx = f" (+{state.overflow_count} рез.)" if state.overflow_count > 0 else ""
-            c.itemconfigure(
-                self._block_counters["shelves"],
-                text=f"I(t)={state.shelf_count}/{cfg.logistics.K_s}{ovf_sfx}",
-            )
-        else:
-            c.itemconfigure(self._block_counters["shelves"], text="—")
-        self._layout_tokens_in_block("shelves", shelf_n, ["#ea580c"] * min(shelf_n, self._max_tokens), is_parcel=True)
-
-        # 8. Returns
-        ret_n = state.return_count if is_mode_b else 0
-        c.itemconfigure(
-            self._block_counters["returns"],
-            text=f"возвр: {state.return_count}" if is_mode_b else "—",
-        )
-        self._layout_tokens_in_block("returns", ret_n, ["#e11d48"] * min(ret_n, self._max_tokens), is_parcel=True)
-
-        # 9. Staff status lamps & dashed binding lines
-        busy_cnt = 0
-        for slot in self._staff_slots:
-            emp_key = str(slot["emp_key"])
-            raw_id = emp_key.split(":", 1)[-1]
-            st = state.staff_states.get(emp_key, state.staff_states.get(raw_id, "OFF_SHIFT"))
-            if st in BUSY_STATES:
-                busy_cnt += 1
-            color = _STAFF_STATUS_COLORS.get(st, "#64748b")
-            short_st = _STAFF_SHORT_LABEL.get(st, st[:4])
-            c.itemconfigure(slot["lamp_id"], fill=color)
-            c.itemconfigure(slot["label_id"], text=self._fit_staff_label(raw_id, short_st))
-
-            binding = state.staff_bindings.get(emp_key) or state.staff_bindings.get(raw_id)
-            if binding and st in BUSY_STATES and c.itemcget(slot["lamp_id"], "state") != "hidden":
-                target_station = str(binding.get("station", "counter"))
-                if target_station not in self._block_bboxes:
-                    target_station = "counter"
-                tx, ty = self._station_center(target_station)
-                c.coords(slot["line_id"], slot["lx"], slot["ly"], tx, ty)
-                c.itemconfigure(slot["line_id"], fill=color, state="normal")
-            else:
-                c.itemconfigure(slot["line_id"], state="hidden")
-
-        c.itemconfigure(
-            self._block_counters["staff"],
-            text=f"занято: {busy_cnt}/{len(self._staff_slots)}",
-        )
+    def _set_hover(self, key: str | None) -> None:
+        if key != self._hovered:
+            self._hovered = key
+            self._renderer.focus(key)
+            self.canvas.configure(cursor="hand2" if key is not None else "")
 
 
 __all__ = [

@@ -226,12 +226,11 @@ def _subtract_interval(
 
 
 def compute_daily_staff_hours(config: ScenarioConfig) -> float:
-    """Compute exact expected daily staff-hours from employee shift intervals and weekdays."""
+    """Compute planned daily staff-hours from shift intervals, breaks, and weekdays."""
     if not isinstance(config, ScenarioConfig):
         raise TypeError(f"config must be ScenarioConfig, got {type(config).__name__}")
 
     total_sec = 0.0
-    break_policy = config.staff.break_policy
     for emp in config.staff.employees:
         if emp.weekdays is None:
             weight = 1.0
@@ -248,11 +247,7 @@ def compute_daily_staff_hours(config: ScenarioConfig) -> float:
             if s1 <= s0:
                 continue
             pieces = [(s0, s1)]
-            if (
-                break_policy == "zero_cap"
-                and sh.break_start_sec is not None
-                and sh.break_end_sec is not None
-            ):
+            if sh.break_start_sec is not None and sh.break_end_sec is not None:
                 b0 = float(sh.break_start_sec)
                 b1 = float(sh.break_end_sec)
                 if b1 > b0:

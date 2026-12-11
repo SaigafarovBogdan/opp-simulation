@@ -123,13 +123,15 @@ def test_coursework_smoke_end_to_end_outputs(tmp_path: Path) -> None:
         "notify_shelve",
         "hot_pick=False",
         "hot_pick=True",
-        "break=ignore",
-        "break=zero_cap",
+        "without_break",
+        "with_break",
     }
     log_crn = _read_csv(out_dir / "03_logistics_policies_paired_crn.csv")
     assert len(log_crn) > 0
-    zero_cap_row = next(r for r in log_rows if r["scenario"] == "break=zero_cap")
-    assert float(zero_cap_row["on_break_sec_mean"]) > 0.0
+    without_break = next(r for r in log_rows if r["scenario"] == "without_break")
+    with_break = next(r for r in log_rows if r["scenario"] == "with_break")
+    assert float(without_break["on_break_sec_mean"]) == 0.0
+    assert float(with_break["on_break_sec_mean"]) > 0.0
 
     # 4. Dispatch policies CSVs
     disp_rows = _read_csv(out_dir / "04_dispatch_policies.csv")

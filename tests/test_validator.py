@@ -6,6 +6,7 @@ import math
 
 import pytest
 
+from pvzsim.model import validator
 from pvzsim.model.config import (
     SECONDS_PER_DAY,
     SECONDS_PER_HOUR,
@@ -21,7 +22,9 @@ from pvzsim.model.validator import (
     ValidationIssue,
     ValidationResult,
     validate_config,
+    validate_fields,
 )
+from pvzsim.runtime.engine import run
 
 
 def _has_code(issues: list[ValidationIssue], code: str) -> bool:
@@ -121,6 +124,45 @@ def test_mandatory_error_detection(mutator, expected_code: str) -> None:
     assert res.is_valid is False
     assert len(res.errors) >= 1
     assert _has_code(res.errors, expected_code)
+    assert [issue for issue in validate_fields(cfg) if issue.level == "error"] == res.errors
+
+
+def test_validate_fields_skips_load_and_flow_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = ScenarioConfig.default_ozon()
+    cfg.general.warmup_days = cfg.general.horizon_days
+    cfg.staff.class_priorities = {0: 0}
+
+    def unexpected_diagnostics(*args, **kwargs) -> None:
+        pytest.fail("Field checks must not compute load or flow estimates")
+
+    monkeypatch.setattr(validator, "_build_rho_profile", unexpected_diagnostics)
+    monkeypatch.setattr(validator, "_evaluate_flow_balance_a1", unexpected_diagnostics)
+    assert {issue.code for issue in validate_fields(cfg)} == {
+        "GENERAL_ZERO_MEASUREMENT_WINDOW",
+        "STAFF_MISSING_CLASS_PRIORITY",
+    }
+
+
+@pytest.mark.parametrize(("gamma", "blocked"), [(math.inf, False), (-math.inf, True), (math.nan, True)])
+def test_validate_fields_preserves_runtime_gamma_exception(gamma: float, blocked: bool) -> None:
+    cfg = ScenarioConfig.default_ozon()
+    cfg.customer.balk_gamma = gamma
+    cfg.logistics.K_s = 0
+
+    issues = validate_fields(cfg)
+    assert _has_code(issues, "CUSTOMER_INVALID_BALK_GAMMA") is blocked
+    assert _has_code(issues, "LOGISTICS_INVALID_KS")
+    assert _has_code(validate_config(cfg).errors, "CUSTOMER_INVALID_BALK_GAMMA")
+
+
+def test_engine_preserves_failure_from_flow_diagnostics() -> None:
+    cfg = ScenarioConfig.default_ozon()
+    cfg.general.mode = "exogenous_A"
+    cfg.arrivals.visit_lag_days_pmf = {10**309: 1.0}
+
+    assert not any(issue.level == "error" for issue in validate_fields(cfg))
+    with pytest.raises(OverflowError):
+        run(cfg)
 
 
 def test_evening_flight_at_18_triggers_overload_warning() -> None:
@@ -201,6 +243,7 @@ def test_invalid_sampler_specification_returns_error_without_raising() -> None:
     dist_error_fields = {issue.field for issue in res.errors if issue.code == "DIST_SAMPLER_ERROR"}
     assert "operations.handover" in dist_error_fields
     assert "customer.queue_patience" in dist_error_fields
+    assert [issue for issue in validate_fields(cfg) if issue.level == "error"] == res.errors
 
 
 def test_general_and_arrivals_validation_errors() -> None:
@@ -312,9 +355,8 @@ def test_load_profile_distinguishes_shift_gaps_and_scheduled_breaks() -> None:
     gap = [iv for iv in res_uncovered.rho_profile if 12.0 * SECONDS_PER_HOUR <= iv.start_sec < 14.0 * SECONDS_PER_HOUR]
     assert gap and all(iv.staff_count == iv.total_work_rate == iv.rho == 0.0 for iv in gap)
 
-    # In contrast, a break within a shift still contributes to the diagnostic load profile.
     cfg_break = _healthy_two_staff_config()
-    cfg_break.staff.break_policy = "zero_cap"
+    cfg_break.general.mode = "exogenous_A"
     cfg_break.staff.employees = [
         EmployeeConfig(
             emp_id="E1",
@@ -332,7 +374,31 @@ def test_load_profile_distinguishes_shift_gaps_and_scheduled_breaks() -> None:
     res_break = validate_config(cfg_break)
     assert res_break.is_valid is True
     assert not _has_code(res_break.warnings, "STAFF_ZERO_COVERAGE")
-    assert any(iv.start_sec == 13.0 * SECONDS_PER_HOUR and iv.staff_count == 0 for iv in res_break.rho_profile)
+    intervals = [iv for iv in res_break.rho_profile if 13 * SECONDS_PER_HOUR <= iv.start_sec < 13.5 * SECONDS_PER_HOUR]
+    assert intervals and all(iv.staff_count == iv.customer_work_rate == iv.rho == 0.0 for iv in intervals)
+
+
+def test_weekday_relief_keeps_visit_load_during_a_personal_break() -> None:
+    cfg = ScenarioConfig.default_ozon()
+    hour = SECONDS_PER_HOUR
+    cfg.general.mode = "exogenous_A"
+    cfg.arrivals.weekday_mults = [1.0] * 7
+    cfg.staff.employees = [
+        EmployeeConfig(emp_id="E1", shifts=[ShiftInterval(9 * hour, 21 * hour, 13 * hour, 14 * hour)]),
+        EmployeeConfig(emp_id="E2", shifts=[ShiftInterval(9 * hour, 21 * hour)], weekdays=[0]),
+    ]
+    with_break = validate_config(cfg)
+    cfg.staff.employees[0].shifts[0] = ShiftInterval(9 * hour, 21 * hour)
+    without_break = validate_config(cfg)
+
+    def at_break(report: ValidationResult) -> RhoInterval:
+        return next(iv for iv in report.rho_profile if iv.start_sec <= 13 * hour < iv.end_sec)
+
+    actual, baseline = at_break(with_break), at_break(without_break)
+    assert actual.staff_count == pytest.approx(1 / 7)
+    assert baseline.customer_work_rate > 0
+    assert actual.customer_work_rate == pytest.approx(baseline.customer_work_rate / 7)
+    assert with_break.flow_balance.daily_orders < without_break.flow_balance.daily_orders
 
 
 def test_weekday_schedule_scales_visits_and_staff_in_load_estimate() -> None:
@@ -392,3 +458,6 @@ def test_validation_result_properties_and_type_checks() -> None:
 
     with pytest.raises(TypeError):
         validate_config("not_a_config")  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        validate_fields("not_a_config")  # type: ignore[arg-type]

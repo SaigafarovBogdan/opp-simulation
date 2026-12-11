@@ -1,23 +1,28 @@
-"""Tkinter desktop GUI for scenario configuration, replay, and experiments."""
+"""Tkinter desktop workspace and reusable simulation views."""
 
-from pvzsim.gui.app import PVZApp, PVZMainWindow, ValidatorPanel, launch_app
-from pvzsim.gui.experiments_ui import ExperimentsPanel, ValidationSubtab
-from pvzsim.gui.inspector import ConfigInspector, FlightTableEditor
-from pvzsim.gui.pipeline_view import PipelineView, ReplayReducer, ReplayState, apply_event
-from pvzsim.gui.replay_panel import ReplayPanel
+from importlib import import_module
 
-__all__ = [
-    "ConfigInspector",
-    "ExperimentsPanel",
-    "FlightTableEditor",
-    "PVZApp",
-    "PVZMainWindow",
-    "PipelineView",
-    "ReplayPanel",
-    "ReplayReducer",
-    "ReplayState",
-    "ValidationSubtab",
-    "ValidatorPanel",
-    "apply_event",
-    "launch_app",
-]
+_EXPORTS = {
+    "ConfigInspector": "inspector",
+    "ExperimentsPanel": "experiments_ui",
+    "FlightTableEditor": "inspector",
+    "PVZApp": "app",
+    "PVZMainWindow": "app",
+    "PipelineView": "pipeline_view",
+    "ReplayPanel": "replay_panel",
+    "ReplayReducer": "pipeline_view",
+    "ReplayState": "pipeline_view",
+    "ValidationSubtab": "experiments_ui",
+    "apply_event": "pipeline_view",
+    "launch_app": "app",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    # Import the experiment tools and Tk widgets only when a caller needs them.
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{_EXPORTS[name]}", __name__), name)
+    globals()[name] = value
+    return value

@@ -14,13 +14,13 @@ def test_daily_windows_join_overlap_and_handoff_without_filling_gaps() -> None:
             ),
             EmployeeConfig(emp_id="B", weekdays=[0, 1], shifts=[ShiftInterval(220, 300)]),
             EmployeeConfig(emp_id="C", weekdays=[0], shifts=[ShiftInterval(300, 400)]),
-        ],
-        break_policy="zero_cap",
+        ]
     )
 
     assert [shift.start_sec for shift in employee_shifts_on_day(staff.employees[0], 0)] == [100, 500]
     assert daily_open_windows(staff, 0) == [(100, 400), (500, 600)]
     assert daily_open_windows(staff, 1) == [(220, 300)]
+    # The sole employee's break does not split planned opening hours.
     assert daily_open_windows(staff, 2) == [(100, 250), (500, 600)]
     assert daily_open_windows(staff, 3) == []
     assert daily_open_windows(staff, 7) == daily_open_windows(staff, 0)
