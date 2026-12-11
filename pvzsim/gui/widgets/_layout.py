@@ -31,7 +31,8 @@ def error_label(master: tk.Misc, variable: tk.StringVar, **grid: object) -> ttk.
         else:
             label.grid_remove()
 
-    variable.trace_add("write", update)
+    trace = variable.trace_add("write", update)
+    label.bind("<Destroy>", lambda _event: variable.trace_remove("write", trace), add="+")
     update()
     return label
 

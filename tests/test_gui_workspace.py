@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Iterator
 from time import monotonic, sleep
 import tkinter as tk
@@ -10,7 +11,7 @@ from tkinter import ttk
 import pytest
 
 from pvzsim.gui.app import PVZApp
-from pvzsim.model.config import SECONDS_PER_DAY, SECONDS_PER_HOUR, ScenarioConfig
+from pvzsim.model.config import SECONDS_PER_DAY, SECONDS_PER_HOUR, DistConfig, ScenarioConfig
 
 
 def _wait_for_run(app: PVZApp) -> None:
@@ -23,6 +24,8 @@ def _wait_for_run(app: PVZApp) -> None:
 
 @pytest.fixture
 def workspace() -> Iterator[PVZApp]:
+    # Finalize widgets from earlier tests on the Tk thread, not on the simulation worker.
+    gc.collect()
     try:
         app = PVZApp()
     except tk.TclError as exc:
@@ -215,10 +218,14 @@ def test_preset_replacement_confirms_even_not_yet_committed_changes(workspace: P
     window = workspace.main_window
     fields = workspace.inspector.auto_forms["general"].vars
     fields["horizon_days"].set("9")
+    workspace.select_section("operations", "identify")
+    editor = workspace.inspector.operation_editor
+    editor.mean_var.set("83")
     monkeypatch.setattr("pvzsim.gui.app.messagebox.askyesno", lambda *_args, **_kwargs: False)
     window.preset_var.set("Один сотрудник")
     window._on_preset()
     assert fields["horizon_days"].get() == "9"
+    assert editor.mean_var.get() == "83"
     assert len(workspace.config.staff.employees) == 2
 
     monkeypatch.setattr("pvzsim.gui.app.messagebox.askyesno", lambda *_args, **_kwargs: True)
@@ -226,18 +233,47 @@ def test_preset_replacement_confirms_even_not_yet_committed_changes(workspace: P
     window._on_preset()
     assert workspace.config.general.horizon_days == 7
     assert len(workspace.config.staff.employees) == 1
+    assert not workspace.inspector.has_pending_changes()
 
 
-def test_open_path_requires_explicit_discard_of_an_existing_draft(workspace: PVZApp, tmp_path) -> None:
+def test_open_path_requires_explicit_discard_of_an_existing_draft(
+    workspace: PVZApp, tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     target = tmp_path / "scenario.json"
-    ScenarioConfig.default_ozon().to_json(target)
+    incoming = ScenarioConfig.default_ozon()
+    incoming.name = "Новый сценарий"
+    incoming.operations.identify = DistConfig(family="det", mean=17)
+    incoming.to_json(target)
     fields = workspace.inspector.auto_forms["general"].vars
     fields["horizon_days"].set("9")
+    workspace.select_section("operations", "identify")
+    editor = workspace.inspector.operation_editor
+    monkeypatch.setattr("pvzsim.gui.widgets.distribution_editor._PREVIEW_DELAY_MS", 0)
+    editor.mean_var.set("83")
+    workspace.update()
+    moments = editor.moments_var.get()
+    assert moments.startswith("Среднее 83.00 с")
+    assert workspace.config.operations.identify.mean == 83
+    assert not editor.has_pending_changes()
+
     with pytest.raises(ValueError, match="Сохраните изменения"):
         workspace.open_json(target)
     assert fields["horizon_days"].get() == "9"
+    assert editor.mean_var.get() == "83"
+    assert editor.moments_var.get() == moments
+
+    editor.mean_var.set("92")  # Replace the scenario before this preview runs.
     workspace.open_json(target, discard_changes=True)
-    assert workspace.config.general.horizon_days == 7
+    workspace.update()
+    assert editor.mean_var.get() == "17"
+    assert editor.moments_var.get().startswith("Среднее 17.00 с")
+    assert list(editor.ax.lines[0].get_xdata()) == [17, 17]
+    assert fields["horizon_days"].get() == "7"
+    assert not workspace.main_window.has_unsaved_changes()
+
+    saved = tmp_path / "saved.json"
+    workspace.save_json(saved)
+    assert ScenarioConfig.from_json(saved) == ScenarioConfig.from_json(target)
 
 
 def test_result_view_failure_preserves_last_valid_run(workspace: PVZApp, monkeypatch: pytest.MonkeyPatch) -> None:

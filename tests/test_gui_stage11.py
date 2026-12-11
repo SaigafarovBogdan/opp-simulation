@@ -21,7 +21,6 @@ from pvzsim.model.config import (
     SECONDS_PER_DAY,
     SECONDS_PER_HOUR,
     SECONDS_PER_MINUTE,
-    DistConfig,
     FlightSchedule,
     ScenarioConfig,
 )
@@ -237,6 +236,26 @@ def test_shift_editor_changes_opening_windows_for_the_selected_weekday() -> None
         app.destroy()
 
 
+def test_shift_coverage_keeps_the_grid_visible_between_shift_bars() -> None:
+    cfg = ScenarioConfig.default_ozon()
+    shift = cfg.staff.employees[1].shifts[0]
+    shift.break_start_sec = 18 * SECONDS_PER_HOUR
+    shift.break_end_sec = 18.5 * SECONDS_PER_HOUR
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        canvas = ShiftGantt(root, config=cfg).gantt_canvas
+        items = canvas.find_all()
+        filled_rectangles = [
+            item for item in items if canvas.type(item) == "rectangle" and canvas.itemcget(item, "fill")
+        ]
+        assert len(filled_rectangles) == 3  # Two shifts and one break, without row backgrounds.
+        assert sum(bool(canvas.itemcget(item, "stipple")) for item in filled_rectangles) == 1
+        assert sum(canvas.type(item) == "line" for item in items) == 7  # Every 4 hours from 00:00 to 24:00.
+    finally:
+        root.destroy()
+
+
 def test_standalone_widgets_initialization_smoke() -> None:
     cfg = ScenarioConfig.default_ozon()
     root = tk.Tk()
@@ -264,7 +283,7 @@ def test_standalone_widgets_initialization_smoke() -> None:
         root.destroy()
 
 
-def test_inspector_unit_conversion_and_widget_sync() -> None:
+def test_inspector_unit_conversion_and_widget_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = ScenarioConfig.default_ozon()
     changes: list[ScenarioConfig] = []
     root = tk.Tk()
@@ -314,9 +333,10 @@ def test_inspector_unit_conversion_and_widget_sync() -> None:
         # 4. Operations: DistributionEditor sync
         inspector.select_section("operations", sub_key="search")
         op_ed = inspector.operation_editor
+        monkeypatch.setattr("pvzsim.gui.widgets.distribution_editor._PREVIEW_DELAY_MS", 0)
         op_ed.mean_var.set("42")
         op_ed.scv_var.set("0.6")
-        op_ed._commit_from_ui()
+        root.update()
         assert win.config.operations.search.mean == pytest.approx(42.0)
         assert win.config.operations.search.scv == pytest.approx(0.6)
 
@@ -352,7 +372,7 @@ def test_inspector_unit_conversion_and_widget_sync() -> None:
         root.destroy()
 
 
-def test_invalid_configuration_blocks_run_and_recovers(tmp_path: Path) -> None:
+def test_invalid_configuration_blocks_run_and_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app = PVZApp(config=ScenarioConfig.default_ozon())
     try:
         app.withdraw()
@@ -381,8 +401,8 @@ def test_invalid_configuration_blocks_run_and_recovers(tmp_path: Path) -> None:
         # Invalid draft stays local and blocks Save/Run instead of reusing the old SCV.
         app.select_section("operations", sub_key="identify")
         op_ed = app.inspector.operation_editor
+        monkeypatch.setattr("pvzsim.gui.widgets.distribution_editor._PREVIEW_DELAY_MS", 0)
         op_ed.scv_var.set("-1")
-        op_ed._commit_from_ui()
         app.update()
 
         assert app.inspector.has_pending_changes()
@@ -419,11 +439,12 @@ def test_save_json_and_open_json_roundtrip(tmp_path: Path) -> None:
         app.inspector.set_field_value("customer", "eta_max_wait_sec", 20.0)
         app.inspector.set_field_value("logistics", "T_store_sec", 5.0)
         app.inspector.set_field_value("logistics", "K_s", 700)
-        app.inspector.set_field_value(
-            "operations",
-            "handover",
-            DistConfig(family="gamma", mean=25.0, scv=0.35),
-        )
+        app.select_section("operations", sub_key="handover")
+        op_ed = app.inspector.operation_editor
+        op_ed.family_var.set("gamma")
+        op_ed.mean_var.set("25")
+        op_ed.scv_var.set("0.35")
+        assert op_ed.has_pending_changes()
 
         saved_path = app.save_json(json_file)
         assert saved_path == json_file

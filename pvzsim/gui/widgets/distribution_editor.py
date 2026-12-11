@@ -33,6 +33,7 @@ _KNOWN_PARAMS = {
     "normal_pos": {"mu", "sd", "sigma", "mode"},
 }
 _NORMAL_MODES = ("Заменять отрицательные нулём", "Перевыбирать отрицательные")
+_PREVIEW_DELAY_MS = 200
 
 
 def _explicit_points(cfg: DistConfig) -> tuple[float, float, float] | None:
@@ -71,9 +72,14 @@ def _component_data(raw: Any) -> tuple[Any, DistConfig]:
 class _DistFields(ttk.Frame):
     """Distribution inputs; mixture rows reuse the same inputs without additional plots."""
 
-    def __init__(self, master: tk.Misc, *, title: str = "", top_level: bool = False) -> None:
+    def __init__(
+        self, master: tk.Misc, *, title: str = "", top_level: bool = False,
+        on_edit: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(master, padding=4 if top_level else (4, 4, 0, 4))
         self._top_level = top_level
+        self._on_edit = on_edit
+        self._write_traces: list[tuple[tk.Variable, str]] = []
         self._syncing = False
         self._config = DistConfig()
         self._components: list[_ComponentRow] = []
@@ -109,6 +115,25 @@ class _DistFields(ttk.Frame):
             *(v for variables in self._params_vars.values() for v in variables),
         )
         self._build_fields(title)
+        for variable in self._draft.variables:
+            self._watch_edit(variable)
+
+    def _trace_write(self, variable: tk.Variable, callback: Callable[..., None]) -> None:
+        self._write_traces.append((variable, variable.trace_add("write", callback)))
+
+    def _watch_edit(self, variable: tk.Variable) -> None:
+        if self._on_edit is not None:
+            self._trace_write(variable, self._notify_edit)
+
+    def _notify_edit(self, *_args: str) -> None:
+        if not self._syncing and self._on_edit is not None:
+            self._on_edit()
+
+    def destroy(self) -> None:
+        for variable, trace in self._write_traces:
+            variable.trace_remove("write", trace)
+        self._write_traces.clear()
+        super().destroy()
 
     def _build_fields(self, title: str) -> None:
         self.columnconfigure(0, weight=1)
@@ -184,8 +209,8 @@ class _DistFields(ttk.Frame):
             ("Отсечь выше, с", self.trunc_max_var),
         ))
         self.error_label = error_label(self, self.error_var, row=8, column=0, pady=(4, 0))
-        self.family_var.trace_add("write", self._family_changed)
-        self.mode_var.trace_add("write", self._mode_changed)
+        self._trace_write(self.family_var, self._family_changed)
+        self._trace_write(self.mode_var, self._mode_changed)
 
     def _on_family_changed(self) -> None:
         label = self._family_label.get()
@@ -273,7 +298,10 @@ class _DistFields(ttk.Frame):
         self._layout_fields()
 
     def _append_component(self, raw: Any) -> None:
-        row = _ComponentRow(self._rows_frame, raw, self._remove_component)
+        row = _ComponentRow(
+            self._rows_frame, raw, self._remove_component,
+            on_edit=self._notify_edit if self._on_edit is not None else None,
+        )
         self._components.append(row)
         row.grid(row=len(self._components) - 1, column=0, sticky="ew", pady=(4, 0))
         row.number = len(self._components)
@@ -282,6 +310,7 @@ class _DistFields(ttk.Frame):
     def add_component(self) -> None:
         self._append_component({"weight": 1.0, "family": "gamma", "mean": 30.0, "scv": 0.5})
         self._mix_changed = True
+        self._notify_edit()
 
     def _remove_component(self, row: _ComponentRow) -> None:
         self._components.remove(row)
@@ -291,6 +320,14 @@ class _DistFields(ttk.Frame):
             row.grid_configure(row=index - 1)
             row.update_title()
         self._mix_changed = True
+        self._notify_edit()
+
+    def _clear_component_errors(self) -> None:
+        for row in self._components:
+            fields = row._fields
+            if fields.error_var.get():
+                fields.error_var.set("")
+            fields._clear_component_errors()
 
     def _active_variables(self) -> tuple[tk.Variable, ...]:
         family = self.family_var.get()
@@ -385,16 +422,17 @@ class _DistFields(ttk.Frame):
                     raise ValueError("Концентрация γ должна быть больше нуля.")
                 cfg.mean, cfg.scv = _base_moments(family, cfg.three_point, gamma)
         else:
-            if family in _THREE_POINT_FAMILIES and self._draft.changed(self.mode_var):
+            mode_changed = self._draft.changed(self.mode_var)
+            if family in _THREE_POINT_FAMILIES and mode_changed:
                 cfg.three_point = None
                 for keys in _POINT_KEYS:
                     for key in keys:
                         cfg.params.pop(key, None)
-            if self._draft.changed(self.mean_var) or self._draft.changed(self.mode_var):
+            if family_changed or mode_changed or self._draft.changed(self.mean_var):
                 cfg.mean = parse_number(self.mean_var.get(), "Среднее")
             if family in ("exp", "det") and family_changed:
                 cfg.scv = float(family == "exp")
-            elif family not in ("exp", "det") and (self._draft.changed(self.scv_var) or self._draft.changed(self.mode_var)):
+            elif family not in ("exp", "det") and (family_changed or mode_changed or self._draft.changed(self.scv_var)):
                 cfg.scv = parse_number(self.scv_var.get(), "SCV")
         if cfg.mean < 0 or cfg.scv < 0:
             raise ValueError("Среднее и SCV не могут быть отрицательными.")
@@ -411,7 +449,10 @@ class _DistFields(ttk.Frame):
 
 
 class _ComponentRow(ttk.Frame):
-    def __init__(self, master: tk.Misc, raw: Any, on_remove: Callable[[_ComponentRow], None]) -> None:
+    def __init__(
+        self, master: tk.Misc, raw: Any, on_remove: Callable[[_ComponentRow], None], *,
+        on_edit: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(master, padding=(0, 4, 0, 0), style="Surface.TFrame")
         self.columnconfigure(0, weight=1)
         self.original = copy.deepcopy(raw)
@@ -431,11 +472,12 @@ class _ComponentRow(ttk.Frame):
         self._toggle_button = ttk.Button(header, text="Настроить", command=self._toggle)
         self._toggle_button.grid(row=1, column=1, padx=(0, 4))
         ttk.Button(header, text="Удалить", command=lambda: on_remove(self)).grid(row=1, column=2)
-        self._fields = _DistFields(self)
+        self._fields = _DistFields(self, on_edit=on_edit)
         self._fields.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         self._fields._set_fields(cfg)
         self._fields.grid_remove()
-        self._fields.family_var.trace_add("write", self.update_title)
+        self._fields._trace_write(self._fields.family_var, self.update_title)
+        self._fields._watch_edit(self.weight_var)
 
     def _toggle(self) -> None:
         if self._fields.winfo_manager():
@@ -486,7 +528,7 @@ class _ComponentRow(ttk.Frame):
 
 
 class DistributionEditor(_DistFields):
-    """Edit a DistConfig with a density preview and a non-destructive draft."""
+    """Preview and apply valid distribution edits after a short pause."""
 
     def __init__(
         self,
@@ -496,16 +538,15 @@ class DistributionEditor(_DistFields):
         title: str = "",
         on_change: Callable[[DistConfig], None] | None = None,
     ) -> None:
-        super().__init__(master, title=title, top_level=True)
+        self._preview_after_id: str | None = None
+        super().__init__(master, title=title, top_level=True, on_edit=self._schedule_preview)
         self._on_change = on_change
         self.moments_var = tk.StringVar(self)
-        self.apply_btn = ttk.Button(self, text="Обновить график", command=self._commit_from_ui)
-        self.apply_btn.grid(row=9, column=0, sticky="w", pady=(8, 4))
         self.moments_label = note_label(self, textvariable=self.moments_var)
-        self.moments_label.grid(row=10, column=0, sticky="ew")
+        self.moments_label.grid(row=9, column=0, sticky="ew", pady=(4, 0))
 
         plot = ttk.Frame(self, height=220)
-        plot.grid(row=11, column=0, sticky="nsew", pady=(4, 0))
+        plot.grid(row=10, column=0, sticky="nsew", pady=(4, 0))
         plot.grid_propagate(False)
         plot.columnconfigure(0, weight=1)
         plot.rowconfigure(0, weight=1)
@@ -520,16 +561,40 @@ class DistributionEditor(_DistFields):
             entry.bind("<Return>", lambda _e: self._commit_from_ui())
         self.set_config(dist_cfg if dist_cfg is not None else DistConfig())
 
+    def _schedule_preview(self) -> None:
+        self._cancel_preview()
+        self._preview_after_id = self.after(_PREVIEW_DELAY_MS, self._apply_scheduled_edit)
+
+    def _cancel_preview(self) -> None:
+        if self._preview_after_id is not None:
+            self.after_cancel(self._preview_after_id)
+            self._preview_after_id = None
+
+    def _apply_scheduled_edit(self) -> None:
+        self._preview_after_id = None
+        self._commit_from_ui()
+
+    def destroy(self) -> None:
+        self._cancel_preview()
+        # Matplotlib queues its own idle draw on the embedded Tk canvas.
+        if self.canvas._idle_draw_id is not None:
+            self.canvas.get_tk_widget().after_cancel(self.canvas._idle_draw_id)
+            self.canvas._idle_draw_id = None
+        super().destroy()
+
     def set_config(self, dist_cfg: DistConfig, *, preserve_pending: bool = False) -> None:
         if not isinstance(dist_cfg, DistConfig):
             raise TypeError(f"dist_cfg must be DistConfig, got {type(dist_cfg).__name__}")
         if preserve_pending and (self.has_pending_changes() or dist_cfg == self._config):
             return
+        self._cancel_preview()
         self._set_fields(dist_cfg)
         self.refresh_preview()
 
     def get_config(self) -> DistConfig:
         """Validate and return the displayed distribution without accepting the draft."""
+        # Rows restored to their baseline can be reused without re-reading their fields.
+        self._clear_component_errors()
         try:
             cfg = self._read_fields()
             moments = make_sampler(cfg).effective_moments()
@@ -543,18 +608,19 @@ class DistributionEditor(_DistFields):
         return cfg
 
     def accept_config(self, cfg: DistConfig) -> None:
+        self._cancel_preview()
         self._accept_fields(cfg)
         self._draw_preview(cfg)
 
     def _commit_from_ui(self) -> None:
         if self._syncing:
             return
-        try:
-            cfg = self.get_config()
-        except ValueError:
+        self._cancel_preview()
+        cfg = self.refresh_preview()
+        if cfg is None:
             return
         changed = self._config != cfg
-        self.accept_config(cfg)
+        self._accept_fields(cfg)
         if changed and self._on_change is not None:
             self._on_change(cfg)
 
@@ -566,15 +632,15 @@ class DistributionEditor(_DistFields):
                      transform=self.ax.transAxes, color="#475569", fontsize=9)
         self.canvas.draw_idle()
 
-    def refresh_preview(self) -> None:
-        """Recompute moments and redraw the density for the current draft."""
+    def refresh_preview(self) -> DistConfig | None:
+        """Redraw the current draft and return it if the preview succeeds."""
         try:
             cfg = self.get_config()
         except ValueError:
-            return
-        self._draw_preview(cfg)
+            return None
+        return cfg if self._draw_preview(cfg) else None
 
-    def _draw_preview(self, cfg: DistConfig) -> None:
+    def _draw_preview(self, cfg: DistConfig) -> bool:
         try:
             sampler = make_sampler(cfg)
             mean, scv, _ = sampler.effective_moments()
@@ -582,7 +648,7 @@ class DistributionEditor(_DistFields):
         except (ValueError, TypeError, ArithmeticError, RuntimeError) as exc:
             self.error_var.set(f"Не удалось построить плотность: {exc}")
             self._render_error_plot()
-            return
+            return False
 
         self.moments_var.set(f"Среднее {mean:.2f} с · SCV {scv:.3g} · σ {mean * math.sqrt(max(0.0, scv)):.2f} с")
         self.ax.clear()
@@ -608,6 +674,7 @@ class DistributionEditor(_DistFields):
             self.ax.spines[side].set_color("#E2E8F0")
         self.figure.subplots_adjust(left=0.20, right=0.97, bottom=0.22, top=0.96)
         self.canvas.draw_idle()
+        return True
 
 
 __all__ = ["DistributionEditor"]

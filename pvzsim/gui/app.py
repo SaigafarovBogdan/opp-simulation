@@ -424,7 +424,7 @@ class PVZMainWindow(ttk.Frame):
         if not isinstance(config, ScenarioConfig):
             raise TypeError("Ожидается конфигурация сценария PVZSim.")
         config = deepcopy(config)
-        self.inspector.set_config(config)
+        self.inspector.set_config(config, discard_pending=True)
         self._config = config
         self._clean_config = deepcopy(config)
         self._preset_label = label

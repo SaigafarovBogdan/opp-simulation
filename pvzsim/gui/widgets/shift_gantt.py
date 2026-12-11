@@ -714,10 +714,6 @@ class ShiftGantt(ttk.Frame):
             y1 = y0 + row_h
             ymid = 0.5 * (y0 + y1)
 
-            if idx % 2 == 1:
-                canvas.create_rectangle(
-                    left_pad, y0, left_pad + plot_w, y1, fill="#F8FAFC", outline=""
-                )
             label_text = emp.emp_id if len(emp.emp_id) < 6 else f"{emp.emp_id[:5]}…"
             canvas.create_text(
                 left_pad - 6,

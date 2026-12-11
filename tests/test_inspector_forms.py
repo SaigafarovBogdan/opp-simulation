@@ -6,11 +6,13 @@ import tkinter as tk
 from collections.abc import Iterator
 from copy import deepcopy
 from tkinter import ttk
+from unittest.mock import Mock
 
 import pytest
 
 from pvzsim.gui.inspector import ConfigInspector
 from pvzsim.gui.theme import COLORS, install_theme
+from pvzsim.gui.widgets import distribution_editor
 from pvzsim.model.config import SECONDS_PER_HOUR, DistConfig, ScenarioConfig
 
 
@@ -27,6 +29,12 @@ def root() -> Iterator[tk.Tk]:
 @pytest.fixture
 def inspector(root: tk.Tk) -> ConfigInspector:
     return ConfigInspector(root, config=ScenarioConfig.default_ozon())
+
+
+@pytest.fixture
+def live_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Run the real Tk timer on the next update without waiting for wall-clock time.
+    monkeypatch.setattr(distribution_editor, "_PREVIEW_DELAY_MS", 0)
 
 
 def test_nested_notebooks_use_flat_clam_palette(root: tk.Tk) -> None:
@@ -89,6 +97,228 @@ def test_unfocused_fields_survive_navigation_and_refresh(inspector: ConfigInspec
     assert config.operations.search.mean == 42
     assert config.customer.K_q == 20
     assert not inspector.has_pending_changes()
+
+
+@pytest.mark.usefixtures("live_preview")
+def test_operation_editor_debounces_and_applies_valid_edits(
+    root: tk.Tk, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = ScenarioConfig.default_ozon()
+    config.operations.search = DistConfig(family="gamma", mean=12, scv=0.4)
+    changes: list[DistConfig] = []
+    inspector = ConfigInspector(root, config, on_change=lambda cfg: changes.append(deepcopy(cfg.operations.search)))
+    inspector.select_section("operations", "search")
+    editor = inspector.operation_editor
+    preview = Mock(wraps=editor.refresh_preview)
+    monkeypatch.setattr(editor, "refresh_preview", preview)
+
+    editor.family_combo.set("Экспоненциальное")
+    editor.family_combo.event_generate("<<ComboboxSelected>>")
+    root.update()
+    assert preview.call_count == 1
+    assert editor.ax.get_ylabel() == "Плотность, 1/с"
+    assert editor.moments_var.get().startswith("Среднее 12.00 с · SCV 1")
+    assert changes == [DistConfig(family="exp", mean=12, scv=1)]
+
+    editor.mean_entry.delete(0, "end")
+    editor.mean_entry.insert(0, "24")
+    editor.shift_var.set("5")
+    assert preview.call_count == 1
+    assert config.operations.search.mean == 12
+    root.update()
+    assert preview.call_count == 2
+    assert editor.moments_var.get().startswith("Среднее 29.00 с")
+    assert list(editor.ax.lines[-1].get_xdata()) == [29, 29]
+    applied = DistConfig(family="exp", mean=24, scv=1, shift=5)
+    assert config.operations.search == applied
+    assert len(changes) == 2
+
+    editor.mean_var.set("NaN")
+    root.update()
+    assert editor.mean_var.get() == "NaN"
+    assert "Среднее" in editor.error_var.get()
+    assert not editor.moments_var.get()
+    assert not editor.ax.axison
+    assert inspector.has_pending_changes()
+    assert config.operations.search == applied
+    assert len(changes) == 2
+
+    editor.mean_var.set("42")
+    root.update()
+    assert preview.call_count == 4
+    assert not editor.error_var.get()
+    assert editor.ax.axison
+    assert editor.moments_var.get().startswith("Среднее 47.00 с")
+    assert config.operations.search == DistConfig(family="exp", mean=42, scv=1, shift=5)
+    assert not inspector.has_pending_changes()
+    assert len(changes) == 3
+
+    editor.family_combo.set("Гамма")
+    editor.family_combo.event_generate("<<ComboboxSelected>>")
+    root.update()
+    assert config.operations.search == DistConfig(family="gamma", mean=42, scv=0.4, shift=5)
+    assert len(changes) == 4
+    assert not inspector.has_pending_changes()
+
+
+@pytest.mark.usefixtures("live_preview")
+def test_operation_preview_tracks_three_point_mode_and_parameters(root: tk.Tk, inspector: ConfigInspector) -> None:
+    inspector.select_section("operations", "search")
+    original = DistConfig(family="pert", mean=14, scv=0.02, three_point=(5, 8, 20))
+    inspector.set_field_value("operations", "search", original)
+    editor = inspector.operation_editor
+    assert editor.moments_var.get().startswith("Среднее 9.50 с")
+
+    editor.pert_gamma_var.set("1")
+    root.update()
+    assert editor.moments_var.get().startswith("Среднее 11.00 с")
+    assert inspector.config.operations.search.params == {"gamma": 1}
+    editor.tp_m_var.set("11")
+    root.update()
+    assert editor.moments_var.get().startswith("Среднее 12.00 с")
+    assert inspector.config.operations.search.three_point == (5, 11, 20)
+
+    editor._method_combo.set("По среднему и SCV")
+    editor._method_combo.event_generate("<<ComboboxSelected>>")
+    root.update()
+    assert editor.moments_var.get().startswith("Среднее 14.00 с · SCV 0.02")
+    assert inspector.config.operations.search.three_point is None
+    assert not editor.has_pending_changes()
+
+
+@pytest.mark.usefixtures("live_preview")
+def test_operation_preview_tracks_nested_mixture_edits_and_clears_local_errors(
+    root: tk.Tk, inspector: ConfigInspector,
+) -> None:
+    inspector.select_section("operations", "search")
+    original = DistConfig(family="mix", mix_components=[{
+        "weight": 1, "family": "mix", "mix_components": [
+            {"weight": 1, "family": "det", "mean": 10},
+            {"weight": 1, "family": "det", "mean": 30},
+        ],
+    }])
+    inspector.set_field_value("operations", "search", original)
+    editor = inspector.operation_editor
+    branch = editor._components[0]._fields
+    leaf = branch._components[0]
+    assert editor.moments_var.get().startswith("Среднее 20.00 с")
+
+    leaf.weight_var.set("3")
+    root.update()
+    assert editor.moments_var.get().startswith("Среднее 15.00 с")
+    leaf._fields.mean_var.set("14")
+    root.update()
+    assert editor.moments_var.get().startswith("Среднее 18.00 с")
+    applied = deepcopy(inspector.config.operations.search)
+    saved_leaf = applied.mix_components[0]["mix_components"][0]
+    assert saved_leaf["weight"] == 3
+    assert saved_leaf["mean"] == 14
+
+    leaf.weight_var.set("?")
+    root.update()
+    assert leaf.weight_var.get() == "?"
+    assert "Вес" in leaf._fields.error_var.get()
+    assert "Компонент" in branch.error_var.get()
+    assert "Компонент" in editor.error_var.get()
+    assert not editor.moments_var.get()
+    assert inspector.config.operations.search == applied
+
+    leaf.weight_var.set("1")
+    leaf._fields.mean_var.set("10")
+    root.update()
+    assert not leaf._fields.error_var.get()
+    assert not branch.error_var.get()
+    assert not editor.error_var.get()
+    assert editor.moments_var.get().startswith("Среднее 20.00 с")
+    assert not editor.has_pending_changes()
+    restored = deepcopy(inspector.config.operations.search)
+
+    branch.add_component()
+    root.update()
+    assert editor.moments_var.get().startswith("Среднее 23.33 с")
+    assert len(inspector.config.operations.search.mix_components[0]["mix_components"]) == 3
+    removed = branch._components[-1]
+    variables = (removed.weight_var, removed._fields.error_var, *removed._fields._draft.variables)
+    branch._remove_component(removed)
+    assert all(not variable.trace_info() for variable in variables)
+    root.update()
+    assert editor.moments_var.get().startswith("Среднее 20.00 с")
+    assert inspector.config.operations.search == restored
+    assert not editor.has_pending_changes()
+
+
+@pytest.mark.usefixtures("live_preview")
+@pytest.mark.parametrize(
+    ("section", "key"),
+    (("logistics", "delay_dist"), ("customer", "queue_patience"), ("customer", "delivery_patience")),
+)
+def test_distribution_tabs_preview_and_apply_without_a_button(
+    root: tk.Tk, inspector: ConfigInspector, section: str, key: str,
+) -> None:
+    inspector.select_section(section, key)
+    original = DistConfig(family="det", mean=12, scv=0)
+    inspector.set_field_value(section, key, original)
+    editor = inspector.dist_editors[key]
+    assert editor.ax.get_ylabel() == "Вероятность"
+
+    editor.family_combo.set("Экспоненциальное")
+    editor.family_combo.event_generate("<<ComboboxSelected>>")
+    root.update()
+    assert editor.ax.get_ylabel() == "Плотность, 1/с"
+    assert editor.moments_var.get().startswith("Среднее 12.00 с · SCV 1")
+
+    editor.mean_var.set("42")
+    root.update()
+    assert editor.moments_var.get().startswith("Среднее 42.00 с")
+    assert list(editor.ax.lines[-1].get_xdata()) == [42, 42]
+    assert getattr(getattr(inspector.config, section), key) == DistConfig(family="exp", mean=42, scv=1)
+    assert not inspector.has_pending_changes()
+    assert not any(
+        isinstance(child, ttk.Button) and child.cget("text") in ("Применить параметры", "Обновить график")
+        for child in editor.winfo_children()
+    )
+
+
+@pytest.mark.usefixtures("live_preview")
+def test_operation_preview_cancels_stale_callbacks(
+    root: tk.Tk, inspector: ConfigInspector, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inspector.select_section("operations", "search")
+    inspector.set_field_value("operations", "search", DistConfig(family="det", mean=7))
+    editor = inspector.operation_editor
+    preview = Mock(wraps=editor.refresh_preview)
+    monkeypatch.setattr(editor, "refresh_preview", preview)
+    editor.mean_var.set("42")
+    inspector.set_config(deepcopy(inspector.config))
+    root.update()
+    assert preview.call_count == 1
+    assert editor.moments_var.get().startswith("Среднее 42.00 с")
+    assert inspector.config.operations.search.mean == 42
+
+    replacement = deepcopy(inspector.config)
+    replacement.operations.search = DistConfig(family="det", mean=9)
+    editor.mean_var.set("43")
+    inspector.set_config(replacement, discard_pending=True)
+    root.update()
+    assert preview.call_count == 2
+    assert editor.mean_var.get() == "9"
+    assert editor.moments_var.get().startswith("Среднее 9.00 с")
+    assert not editor.has_pending_changes()
+
+    editor.mean_var.set("44")
+    timer = editor._preview_after_id
+    assert timer is not None
+    background_errors: list[str] = []
+    root.tk.createcommand("bgerror", background_errors.append)
+    try:
+        editor.canvas.draw_idle()
+        editor.destroy()
+        assert timer not in root.tk.call("after", "info")
+        root.update()
+        assert not background_errors
+    finally:
+        root.tk.deletecommand("bgerror")
+    assert preview.call_count == 2
 
 
 def test_mode_change_can_skip_scenario_checks_but_not_syntax(inspector: ConfigInspector) -> None:
